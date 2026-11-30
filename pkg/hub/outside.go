@@ -774,9 +774,6 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		if den := mediaRequestDenial(req); den != nil {
 			return 0, nil, den
 		}
-		if den := h.mediaBotDenial(ns, device); den != nil {
-			return 0, nil, den
-		}
 		mv, ok := h.deps.SA.(MediaVerifier)
 		if !ok {
 			return 0, nil, deny(api.ReasonForbidden, "media sessions are not enabled")
@@ -784,6 +781,11 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		sa, err := mv.VerifyMedia(ctx, tok, ns, device)
 		if err != nil {
 			return 0, nil, asDenial(err)
+		}
+		// After the token binding: an unauthenticated caller must not learn
+		// whether a device is a TeknoirBot.
+		if den := h.mediaBotDenial(ns, device); den != nil {
+			return 0, nil, den
 		}
 		saName, authKind = sa.Name, authMedia
 	case req.OnBehalfOf == "" && req.Posture.Software == softwareGateway:

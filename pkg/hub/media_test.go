@@ -26,11 +26,12 @@ import (
 )
 
 const (
-	mediaToken  = "media-sa-token-SECRET"
-	mediaSA     = "wgm-4cad8e555f53ce9e6104"
-	otherMedia  = "other-media-sa-token-SECRET"
-	termToken   = "terminal-sa-token-SECRET"
-	browserSecr = "browser-turn-secret-SECRET"
+	mediaToken    = "media-sa-token-SECRET"
+	botMediaToken = "media-sa-token-of-a-bot"
+	mediaSA       = "wgm-4cad8e555f53ce9e6104"
+	otherMedia    = "other-media-sa-token-SECRET"
+	termToken     = "terminal-sa-token-SECRET"
+	browserSecr   = "browser-turn-secret-SECRET"
 )
 
 var (
@@ -152,6 +153,7 @@ func TestMediaSessionRefusals(t *testing.T) {
 		status  int
 		reason  string
 	}
+	r.sa.addMedia(botMediaToken, "wgm-bot", testNS, api.BotDevicePrefix+"scout")
 	for _, c := range []tc{
 		{"outside listener", mediaToken, true, nil, http.StatusForbidden, api.ReasonForbidden},
 		{"outside listener without direct", mediaToken, true, func(q *api.ClientSessionRequest) { q.Direct = false }, http.StatusForbidden, api.ReasonForbidden},
@@ -167,7 +169,8 @@ func TestMediaSessionRefusals(t *testing.T) {
 		{"service with a port", mediaToken, false, func(q *api.ClientSessionRequest) { q.Port = 8554 }, http.StatusForbidden, api.ReasonForbidden},
 		{"not a media service", mediaToken, false, func(q *api.ClientSessionRequest) { q.Service = dbSvc.ID }, http.StatusForbidden, api.ReasonForbidden},
 		{"unknown service", mediaToken, false, func(q *api.ClientSessionRequest) { q.Service = "nope" }, http.StatusNotFound, api.ReasonServiceUnknown},
-		{"bot device by name", mediaToken, false, func(q *api.ClientSessionRequest) { q.Device = api.BotDevicePrefix + "scout" }, http.StatusForbidden, api.ReasonForbidden},
+		// The token is bound to tb-scout, so only the tb- name check can refuse it.
+		{"bot device by name", botMediaToken, false, func(q *api.ClientSessionRequest) { q.Device = api.BotDevicePrefix + "scout" }, http.StatusForbidden, api.ReasonForbidden},
 		{"another device's media SA", "media-other-device", false, nil, http.StatusForbidden, api.ReasonForbidden},
 		// A web terminal or gateway token (delegation audience) with media posture.
 		{"wgt- token with media posture", termToken, false, nil, http.StatusUnauthorized, api.ReasonUnauthenticated},
@@ -206,6 +209,16 @@ func TestMediaSessionRefusals(t *testing.T) {
 	r.flags.SetEntry(e)
 	st, body := r.clientSessionInternal(mediaToken, mediaReq(r))
 	wantReason(t, st, body, http.StatusForbidden, api.ReasonForbidden)
+
+	// Without a valid token the bot flag is not revealed: 401, not 403.
+	st, body = r.clientSessionInternal("not-a-token", mediaReq(r))
+	wantReason(t, st, body, http.StatusUnauthorized, api.ReasonUnauthenticated)
+	st, body = r.clientSessionInternal("not-a-token", func() api.ClientSessionRequest {
+		q := mediaReq(r)
+		q.Device = api.BotDevicePrefix + "scout"
+		return q
+	}())
+	wantReason(t, st, body, http.StatusUnauthorized, api.ReasonUnauthenticated)
 }
 
 func TestMediaSessionWithoutMediaVerifierIsRefused(t *testing.T) {
@@ -296,22 +309,52 @@ func TestMediaRenewal(t *testing.T) {
 	ended(resp)
 }
 
-// TestMediaServiceDenialIsTheRenewalCheck: renewals (and the enforcer, which
-// is faster) run serviceDenialLive, which refuses a media session once its
-// service is no longer media.
-func TestMediaServiceDenialIsTheRenewalCheck(t *testing.T) {
-	r := newMediaRig(t)
-	resp := mediaSessionOK(t, r)
-	// The enforcer would end it at once; call renew directly on the session to
-	// check that renewal applies the same rule.
-	s := r.h.sessionByAddr(mustAddr(t, resp.Address))
-	plain := liveSvc
-	plain.Media = false
-	p := r.policy
-	p.Services = []api.ServiceSpec{plain, dbSvc}
-	if den := r.h.serviceDenialLive(s, p); den == nil || den.reason != api.ReasonForbidden || den.msg != "not a media service" {
-		t.Fatalf("denial %+v", den)
+// TestMediaRenewalRechecks: a renewal refuses a media session whose service
+// lost media:true or whose device became a TeknoirBot, even when the enforcer
+// was never notified (the changes are made without notifying subscribers).
+func TestMediaRenewalRechecks(t *testing.T) {
+	renew := func(r *rig, resp api.SessionResponse) (int, []byte) {
+		r.renewLimitReset(resp.SessionID)
+		return r.tunnelPost(api.RenewPath, resp.Address, mediaToken, api.RenewRequest{})
 	}
+	ended := func(t *testing.T, r *rig, resp api.SessionResponse) {
+		t.Helper()
+		waitFor(t, "media session to end", func() bool { return r.h.sessionByAddr(mustAddr(t, resp.Address)) == nil })
+	}
+
+	t.Run("media flag cleared", func(t *testing.T) {
+		r := newMediaRig(t)
+		resp := mediaSessionOK(t, r)
+		plain := liveSvc
+		plain.Media = false
+		p := r.policy
+		p.Services = []api.ServiceSpec{plain, dbSvc}
+		r.pol.mu.Lock()
+		r.pol.m[devKey{p.Namespace, p.Device}] = p
+		r.pol.mu.Unlock()
+		if r.h.sessionByAddr(mustAddr(t, resp.Address)) == nil {
+			t.Fatal("the session ended without a notify")
+		}
+		st, body := renew(r, resp)
+		wantReason(t, st, body, http.StatusForbidden, api.ReasonForbidden)
+		if !strings.Contains(string(body), "not a media service") {
+			t.Errorf("body %s", body)
+		}
+		ended(t, r, resp)
+	})
+
+	t.Run("device became a bot", func(t *testing.T) {
+		r := newMediaRig(t)
+		resp := mediaSessionOK(t, r)
+		e, _ := r.flags.Flags(testNS, testDevice)
+		e.BotKnown, e.Bot = true, "scout"
+		r.flags.mu.Lock()
+		r.flags.m[devKey{testNS, testDevice}] = e
+		r.flags.mu.Unlock()
+		st, body := renew(r, resp)
+		wantReason(t, st, body, http.StatusForbidden, api.ReasonForbidden)
+		ended(t, r, resp)
+	})
 }
 
 func TestMediaEnforce(t *testing.T) {
@@ -710,5 +753,44 @@ func TestMediaMetricsCarryTheAuthLabel(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("metrics lack %s", want)
 		}
+	}
+}
+
+// TestMediaSpliceRefusesABot: a new connection of a media session is refused
+// once its device is a TeknoirBot, even before any enforcer runs (the flags
+// change without notifying subscribers).
+func TestMediaSpliceRefusesABot(t *testing.T) {
+	agent := &svcAgent{}
+	w := newSvcRig(t, capsFull, []api.ServiceSpec{liveSvc}, agent)
+	w.sa.addMedia(mediaToken, mediaSA, testNS, testDevice)
+	cli, _ := w.serviceClient(mediaToken, api.ServiceNVRLiveID, func(q *api.ClientSessionRequest) {
+		q.Direct = true
+		q.Posture = api.Posture{Software: api.PostureSoftwareMedia, Version: "test"}
+	})
+	c, err := dialSplice(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo(t, c, "before")
+	_ = c.Close()
+
+	e, _ := w.flags.Flags(testNS, testDevice)
+	e.BotKnown, e.Bot = true, "scout"
+	w.flags.mu.Lock()
+	w.flags.m[devKey{testNS, testDevice}] = e
+	w.flags.mu.Unlock()
+
+	c, err = dialSplice(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = c.Write([]byte("x"))
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatal("a connection to a TeknoirBot was spliced")
+	}
+	_ = c.Close()
+	if n := len(agent.connects()); n != 1 {
+		t.Fatalf("agent saw %d connects, want 1", n)
 	}
 }
