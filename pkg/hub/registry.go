@@ -84,6 +84,7 @@ func (h *Hub) admitLocked(s *session) *denial {
 		m[s.id] = s
 		h.perSubj[subjKey]++
 		h.perSubjAll[s.limitKey()]++
+		h.met.clientSessions.WithLabelValues(s.authLabel()).Inc()
 	}
 	h.met.sessions.WithLabelValues(s.kind).Inc()
 	h.met.creates.WithLabelValues(s.kind).Inc()
@@ -125,6 +126,7 @@ func (h *Hub) detachLocked(s *session) {
 		if h.perSubjAll[s.limitKey()] <= 0 {
 			delete(h.perSubjAll, s.limitKey())
 		}
+		h.met.clientSessions.WithLabelValues(s.authLabel()).Dec()
 	}
 	h.met.sessions.WithLabelValues(s.kind).Dec()
 }

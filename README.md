@@ -138,6 +138,9 @@ delegated sessions, the budget is per (service account, email).
 | `STATUS_ADDR` | listener for the Backstage live status and admin API (the chart sets `:8082`); off when empty | off |
 | `BACKSTAGE_SA` | full username of the Backstage service account (`system:serviceaccount:<ns>:<name>`), required with `STATUS_ADDR` | |
 | `STATUS_AUDIENCE` | audience of the projected token the Backstage backend presents on the status listener | `teknoir-ztna-status` (`api.StatusTokenAudience`) |
+| `TURN_BROWSER_SECRET_REF` | `namespace/name` of the browser TURN Gateway's own Secret (key `secret`, never the device secret) for `POST /v1/turn/browser` on the status listener; off when empty (the route answers 503 `turn_unavailable`) | off |
+| `TURN_BROWSER_URLS` | comma-separated TURN URLs of the browser realm | `turn:turn.<DOMAIN>:3479?transport=udp` |
+| `TURN_BROWSER_TTL` | lifetime of a browser TURN credential (user `browser/<ns>/<random>`) | `1h` |
 | `ORG_GATE_MODE` | org gate: `enforce`, `audit` (log and count `would_deny`, allow) or `off`; any other value stops the hub | `enforce` |
 | `LEADER_ELECTION` | name of the Lease in `HUB_NAMESPACE` to elect a serving replica on (the chart sets `wg-hub`); empty: no election, the hub always serves | off |
 | `POD_NAME` | identity in the election and the pod whose label is set (downward API); required with `LEADER_ELECTION` | |
@@ -279,6 +282,37 @@ must send that token; until it does, every status call is refused.
   `op=admin_end` with the requester from the header `api.StatusRequesterHeader` (`X-Ztna-Requester`, an email,
   else `unknown`) and the Backstage identity. Device sessions cannot be ended
   here (404).
+- `POST /v1/turn/browser` (`api.BrowserTURNPath`) with `{"namespace":"<ns>"}`
+  returns `api.TURNCredentials` of the browser realm (user
+  `<exp>:browser/<ns>/<16 hex random>`, HMAC with the `TURN_BROWSER_SECRET_REF`
+  secret, valid `TURN_BROWSER_TTL`) for the cloud camera path; Backstage calls it
+  after its own viewer checks. The namespace must be a DNS label (400). Without a
+  browser secret, or when it cannot be read: 503 `turn_unavailable`. The audit
+  line `op=turn_browser` names the TURN user, the requester (`X-Ztna-Requester`)
+  and the Backstage identity; never the password.
+
+Console rows carry `kind`: `keycloak`, `sa` (a user through a delegating SA),
+`gateway` or `media`. The metrics `wghub_client_sessions_active{auth}` and
+`wghub_client_denials_total{auth,op,reason}` use the same values.
+
+### Media sessions (`software: media-dialer`)
+
+A media dialer (`wg-media-dialer`, one per live device) relays RTSP from the
+device's NVR to the cloud relay. It is a session kind of its own (`authMedia`):
+its token is a projected token of its own service account `wgm-<hash>` in the hub
+namespace with audience `api.MediaTokenAudience` (`teknoir-ztna-media`), checked
+by `MediaVerifier.VerifyMedia` (TokenReview for that audience, the `wgm-` prefix,
+the device-controller label and the (ns, device) annotations). `Verify` and
+`VerifyDelegate` refuse that audience and every `wgm-` name, and `VerifyMedia`
+refuses everything else, so a web-terminal or gateway token can never open a
+media session and the reverse. Only on the internal API, only `direct: true`,
+without `onBehalfOf`, plane B or a raw port, never for ssh and never for a
+TeknoirBot (`tb-` name or a flags entry with `bot`). There is no user: no
+SubjectAccessReview and no org gate (Backstage is the viewer gate). Instead the
+session reaches only policy services that are `media: true` NOW: create, every
+connection, every renewal and the enforcer all check it (`serviceDenial`), so
+clearing the flag ends the session within one enforce cycle. The agent sees
+`as: "media:<sa>"` (logged only). Its quota key is `sa-media:<sa>`.
 
 ### Delegated gateway sessions (`software: web-gateway`)
 

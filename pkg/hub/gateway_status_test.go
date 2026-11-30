@@ -35,14 +35,7 @@ const (
 func (f *fakeSA) VerifyDelegate(ctx context.Context, token, ns, device string) (SAIdentity, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	name, ok := f.tokens[token]
-	if !ok {
-		return SAIdentity{}, ErrUnauthenticated
-	}
-	if b := f.bindings[name]; b != [2]string{ns, device} {
-		return SAIdentity{}, ErrForbidden
-	}
-	return SAIdentity{Name: name}, nil
+	return f.delegateLocked(token, ns, device)
 }
 
 // gwSession creates a gateway (perConn) session for service.

@@ -72,6 +72,10 @@ func envDuration(key, def string) (time.Duration, error) {
 	return d, nil
 }
 
+// browserTURNPort is the UDP port of the browser TURN Gateway
+// (teknoir-turn-browser), the default for TURN_BROWSER_URLS.
+const browserTURNPort = 3479
+
 // handoverBudget bounds the notices of the planned handover: lease release and
 // the wait for the successor (HANDOVER_WAIT, 10 s) and the settle pause (2 s)
 // come on top, and everything stays within the 30 s termination grace period.
@@ -168,6 +172,34 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// Browser TURN credentials (the browser realm of the cloud camera path):
+	// off unless TURN_BROWSER_SECRET_REF names the browser Gateway's own
+	// secret, which must not be the device secret.
+	var browserTURN hub.TURNMinter
+	if ref := env("TURN_BROWSER_SECRET_REF", ""); ref != "" {
+		if ref == env("TURN_SECRET_REF", "stunner-system/stunner-auth-secret") {
+			return errors.New("TURN_BROWSER_SECRET_REF must name another secret than TURN_SECRET_REF")
+		}
+		urls := hub.SplitList(env("TURN_BROWSER_URLS", ""))
+		if len(urls) == 0 && domain != "" {
+			urls = []string{fmt.Sprintf("turn:%s.%s:%d?transport=udp", api.TURNHostPrefix, domain, browserTURNPort)}
+		}
+		if len(urls) == 0 {
+			return errors.New("TURN_BROWSER_SECRET_REF needs TURN_BROWSER_URLS or DOMAIN")
+		}
+		ttl, err := envDuration("TURN_BROWSER_TTL", "1h")
+		if err != nil {
+			return err
+		}
+		if ttl == 0 {
+			return errors.New("TURN_BROWSER_TTL must be positive")
+		}
+		src, err := hub.NewK8sSecretSource(cs, ref, 30*time.Second)
+		if err != nil {
+			return err
+		}
+		browserTURN = hub.NewTURNMinter(src.Secret, urls, ttl, nil)
+	}
 	// The status listener (live status and admin actions for the Backstage
 	// backend) is off unless STATUS_ADDR is set; it then needs BACKSTAGE_SA, the
 	// full username of the Backstage service account.
@@ -229,6 +261,8 @@ func run() error {
 		Authz:    hub.NewCachedAuthorizer(hub.NewK8sAuthorizer(cs), 5*time.Second, 1024),
 		TURN:     hub.NewTURNMinter(secrets.Secret, turnURLs, 30*time.Minute, nil),
 		Status:   hub.NewK8sStatusAuth(cs, env("STATUS_AUDIENCE", api.StatusTokenAudience)),
+
+		BrowserTURN: browserTURN,
 	})
 	if err != nil {
 		return err

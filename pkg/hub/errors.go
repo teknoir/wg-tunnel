@@ -36,6 +36,7 @@ var reasonStatus = map[string]int{
 	api.ReasonSessionMaxAge:   http.StatusForbidden,
 	api.ReasonBadRequest:      http.StatusBadRequest,
 	api.ReasonInternal:        http.StatusInternalServerError,
+	api.ReasonTURNUnavailable: http.StatusServiceUnavailable,
 }
 
 // ErrMissingAudience is returned by the Keycloak verifier in enforce mode for a

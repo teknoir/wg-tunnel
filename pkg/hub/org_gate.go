@@ -181,6 +181,11 @@ func (h *Hub) orgEnforce(k devKey) {
 	}
 	h.mu.Unlock()
 	for _, s := range sessions {
+		if s.authKind == authMedia {
+			// No user to place: Backstage is the viewer gate, and orgEval("")
+			// would deny whenever the org document is unavailable.
+			continue
+		}
 		if s.perConn {
 			select {
 			case h.recheck <- struct{}{}:

@@ -113,7 +113,9 @@ func DeviceSubject(namespace, device string) string { return namespace + "/" + d
 
 // Posture is SELF-REPORTED client context. It is advisory: the hub uses it
 // only for compatibility gating (minimum versions) and audit, never as a
-// security signal. Software is "wg-agent", "tnctl" or "web-terminal".
+// security signal. Software is "wg-agent", "tnctl", "web-terminal",
+// "web-gateway" or PostureSoftwareMedia. (The hub does use the media posture
+// to select the media session kind; the token check decides.)
 type Posture struct {
 	Software string `json:"software"`
 	Version  string `json:"version"`
@@ -265,6 +267,9 @@ const (
 	ReasonRateLimited     = "rate_limited"
 	ReasonBadRequest      = "bad_request"
 	ReasonInternal        = "internal"
+	// ReasonTURNUnavailable: the hub cannot mint browser TURN credentials (no
+	// browser secret configured, or it cannot be read). Status port only.
+	ReasonTURNUnavailable = "turn_unavailable"
 	// ReasonHubHandover is the reason of the RevokeNotice a hub sends to every
 	// device session before it hands over to another replica (a planned
 	// restart or a lost lease). The agent ends the session and connects again,
@@ -606,6 +611,21 @@ const (
 	SATokenAudience       = "teknoir-ztna"
 	SAAnnotationNamespace = "ztna.teknoir.org/namespace"
 	SAAnnotationDevice    = "ztna.teknoir.org/device"
+
+	// Media dialers (wg-media-dialer, one per live device) are a separate
+	// session kind: a ServiceAccount named MediaSAPrefix+<hash> in
+	// HubNamespace, with the same device-controller label and annotations as
+	// a delegating SA, whose projected token carries MediaTokenAudience
+	// instead of SATokenAudience. The hub accepts it only with posture
+	// PostureSoftwareMedia, only Direct, internal, and only for services the
+	// policy marks Media. Delegation (Verify/VerifyDelegate) refuses both the
+	// audience and the prefix, and the media verifier refuses everything else.
+	MediaTokenAudience   = "teknoir-ztna-media"
+	MediaSAPrefix        = "wgm-"
+	PostureSoftwareMedia = "media-dialer"
+	// ServiceNVRLiveID is the service id device-controller registers for a
+	// device's NVR live relay (RTSP), marked Media.
+	ServiceNVRLiveID = "nvr-live"
 )
 
 // ---------------------------------------------------------------------------
@@ -741,6 +761,10 @@ type ServiceSpec struct {
 	Protocol    string `json:"protocol"`
 	Web         bool   `json:"web,omitempty"` // published as a browser URL (http only)
 	Description string `json:"description,omitempty"`
+	// Media marks a service a media dialer session (PostureSoftwareMedia) may
+	// reach: kind internal, protocol tcp, not web, never ssh. The agent
+	// ignores it; the hub re-checks it on every connection and renewal.
+	Media bool `json:"media,omitempty"`
 }
 
 // ConnectRequest is the single JSON line a dialer writes to the agent's
@@ -931,10 +955,18 @@ const (
 const (
 	StatusDevicePath    = "/v1/status/devices/" // GET /v1/status/devices/<ns>/<device> -> DeviceLiveStatus
 	AdminEndSessionPath = "/v1/admin/sessions/" // POST /v1/admin/sessions/<id>/end
+	BrowserTURNPath     = "/v1/turn/browser"    // POST BrowserTURNRequest -> TURNCredentials (browser realm)
 	PathDirectLAN       = "direct-lan"
 	PathDirect          = "direct"
 	PathHub             = "hub"
 )
+
+// BrowserTURNRequest asks the hub (HubStatusPort, Backstage only) for TURN
+// credentials of the browser realm for a viewer in Namespace. The response is
+// a TURNCredentials whose Username is "<exp>:browser/<ns>/<random id>".
+type BrowserTURNRequest struct {
+	Namespace string `json:"namespace"`
+}
 
 // DeviceLiveStatus is the hub's live view of one device.
 type DeviceLiveStatus struct {
@@ -990,10 +1022,14 @@ const StatusRequesterHeader = "X-Ztna-Requester"
 // ClientSessionInfo is one client session as shown in the console. Subject is
 // redacted by the Backstage backend for non-admin viewers.
 type ClientSessionInfo struct {
-	ID       string    `json:"id"`
+	ID string `json:"id"`
+	// Kind is how the session authenticated: keycloak (a user), sa (a user
+	// through a delegating service account), gateway (the web gateway) or
+	// media (a media dialer, Subject "media:<service account>").
+	Kind     string    `json:"kind,omitempty"`
 	Subject  string    `json:"subject"`
 	Service  string    `json:"service"`
-	Software string    `json:"software"` // tnctl | web-terminal | web-gateway
+	Software string    `json:"software"` // tnctl | web-terminal | web-gateway | media-dialer
 	Path     string    `json:"path"`     // PathDirectLAN | PathDirect | PathHub
 	Since    time.Time `json:"since"`
 	BytesIn  int64     `json:"bytesIn"`

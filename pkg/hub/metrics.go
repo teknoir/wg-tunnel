@@ -25,6 +25,8 @@ type metrics struct {
 	handoverNotices *prometheus.CounterVec
 	rolePatchErrors prometheus.Counter
 	userTokens      *prometheus.CounterVec
+	clientSessions  *prometheus.GaugeVec
+	clientDenials   *prometheus.CounterVec
 }
 
 func newMetrics() *metrics {
@@ -72,9 +74,18 @@ func newMetrics() *metrics {
 		userTokens: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "wghub_user_tokens_total", Help: "Keycloak tokens presented on create and renew, by whether they carry the hub audience (ztna) or not (legacy).",
 		}, []string{"op", "audience"}),
+		clientSessions: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "wghub_client_sessions_active", Help: "Live client sessions by auth kind (keycloak, sa, gateway, media).",
+		}, []string{"auth"}),
+		clientDenials: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "wghub_client_denials_total", Help: "Denied client session operations (session create, connect, renew) by auth kind, operation and reason.",
+		}, []string{"auth", "op", "reason"}),
 	}
 	m.reg.MustRegister(m.sessions, m.creates, m.decisions, m.revocations, m.conns, m.connsTotal, m.bytes, m.orgGate,
-		m.botCover, m.leader, m.handovers, m.handoverNotices, m.rolePatchErrors, m.userTokens)
+		m.botCover, m.leader, m.handovers, m.handoverNotices, m.rolePatchErrors, m.userTokens, m.clientSessions, m.clientDenials)
+	for _, a := range []string{authKeycloak, authSA, "gateway", authMedia} {
+		m.clientSessions.WithLabelValues(a).Set(0)
+	}
 	// Make zero series visible.
 	m.sessions.WithLabelValues("device").Set(0)
 	m.sessions.WithLabelValues("client").Set(0)

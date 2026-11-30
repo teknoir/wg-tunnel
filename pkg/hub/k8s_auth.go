@@ -30,7 +30,11 @@ type K8sSADelegation struct {
 	ns string
 }
 
-var _ SADelegation = (*K8sSADelegation)(nil)
+var (
+	_ SADelegation     = (*K8sSADelegation)(nil)
+	_ DelegateVerifier = (*K8sSADelegation)(nil)
+	_ MediaVerifier    = (*K8sSADelegation)(nil)
+)
 
 // NewK8sSADelegation returns a verifier for service accounts of hubNamespace.
 func NewK8sSADelegation(cs kubernetes.Interface, hubNamespace string) *K8sSADelegation {
@@ -47,13 +51,42 @@ func (d *K8sSADelegation) Verify(ctx context.Context, token, ns, device, onBehal
 
 // VerifyDelegate implements DelegateVerifier: the same checks as Verify for a
 // session without an asserted user (the web gateway names its users per
-// connection).
+// connection). A media dialer's service account (api.MediaSAPrefix) is never a
+// delegate, whatever its token's audience.
 func (d *K8sSADelegation) VerifyDelegate(ctx context.Context, token, ns, device string) (SAIdentity, error) {
+	id, err := d.verifySA(ctx, token, ns, device, api.SATokenAudience)
+	if err != nil {
+		return SAIdentity{}, err
+	}
+	if strings.HasPrefix(id.Name, api.MediaSAPrefix) {
+		return SAIdentity{}, fmt.Errorf("%w: a media service account cannot delegate", ErrForbidden)
+	}
+	return id, nil
+}
+
+// VerifyMedia implements MediaVerifier: a token for api.MediaTokenAudience of a
+// service account named api.MediaSAPrefix+... in the hub namespace, managed by
+// device-controller and bound to exactly (ns, device).
+func (d *K8sSADelegation) VerifyMedia(ctx context.Context, token, ns, device string) (SAIdentity, error) {
+	id, err := d.verifySA(ctx, token, ns, device, api.MediaTokenAudience)
+	if err != nil {
+		return SAIdentity{}, err
+	}
+	if !strings.HasPrefix(id.Name, api.MediaSAPrefix) {
+		return SAIdentity{}, fmt.Errorf("%w: not a media service account", ErrForbidden)
+	}
+	return id, nil
+}
+
+// verifySA verifies token with a TokenReview for exactly aud and checks that
+// it belongs to a service account of the hub namespace that device-controller
+// manages and that is bound to (ns, device).
+func (d *K8sSADelegation) verifySA(ctx context.Context, token, ns, device, aud string) (SAIdentity, error) {
 	if token == "" || len(token) > maxBearerTokenSize {
 		return SAIdentity{}, fmt.Errorf("%w: bad token length", ErrUnauthenticated)
 	}
 	tr, err := d.cs.AuthenticationV1().TokenReviews().Create(ctx, &authnv1.TokenReview{
-		Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{api.SATokenAudience}},
+		Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{aud}},
 	}, metav1.CreateOptions{})
 	if err != nil {
 		return SAIdentity{}, fmt.Errorf("%w: token review: %v", ErrUnavailable, err)
@@ -63,8 +96,8 @@ func (d *K8sSADelegation) VerifyDelegate(ctx context.Context, token, ns, device 
 	}
 	// The API contract: an empty audience list means "valid for the API
 	// server's own audience", which is exactly what an ordinary pod token
-	// (automounted) is. Require the delegation audience explicitly.
-	if !slices.Contains(tr.Status.Audiences, api.SATokenAudience) {
+	// (automounted) is. Require the expected audience explicitly.
+	if !slices.Contains(tr.Status.Audiences, aud) {
 		return SAIdentity{}, fmt.Errorf("%w: wrong audience", ErrUnauthenticated)
 	}
 	prefix := "system:serviceaccount:" + d.ns + ":"

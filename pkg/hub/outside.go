@@ -728,8 +728,9 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	}
 	// Service-account delegation and direct UDP are in-cluster features: the
 	// outside API (reachable through the ingress gateways) refuses them, no
-	// matter what credential comes with the request.
-	if !d.internal && (req.OnBehalfOf != "" || req.Direct || req.Posture.Software == softwareGateway) {
+	// matter what credential comes with the request. So are media dialers.
+	if !d.internal && (req.OnBehalfOf != "" || req.Direct || req.Posture.Software == softwareGateway ||
+		req.Posture.Software == api.PostureSoftwareMedia) {
 		return 0, nil, deny(api.ReasonForbidden, "delegation and direct sessions are not available on this endpoint")
 	}
 	if !validLabel(req.Namespace) || !validLabel(req.Device) {
@@ -762,6 +763,31 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		perConn       bool
 	)
 	switch {
+	case req.Posture.Software == api.PostureSoftwareMedia:
+		// A media dialer: its own service account and token audience, no
+		// user. It is bound to one device and may only reach the services the
+		// policy marks Media (serviceDenial), Direct, without plane B.
+		d.auth = authMedia
+		if !d.internal {
+			return 0, nil, deny(api.ReasonForbidden, "media sessions are not available on this endpoint")
+		}
+		if den := mediaRequestDenial(req); den != nil {
+			return 0, nil, den
+		}
+		mv, ok := h.deps.SA.(MediaVerifier)
+		if !ok {
+			return 0, nil, deny(api.ReasonForbidden, "media sessions are not enabled")
+		}
+		sa, err := mv.VerifyMedia(ctx, tok, ns, device)
+		if err != nil {
+			return 0, nil, asDenial(err)
+		}
+		// After the token binding: an unauthenticated caller must not learn
+		// whether a device is a TeknoirBot.
+		if den := h.mediaBotDenial(ns, device); den != nil {
+			return 0, nil, den
+		}
+		saName, authKind = sa.Name, authMedia
 	case req.OnBehalfOf == "" && req.Posture.Software == softwareGateway:
 		// The web gateway: a delegating service account without a user. Each
 		// spliced connection names its user (and is authorized) on its own.
@@ -805,19 +831,22 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		d.subject = email + " via sa:" + saName
 	}
 	probe := &session{authKind: authKind, saName: saName, subject: email, perConn: perConn}
-	if perConn {
+	if perConn || authKind == authMedia {
 		d.subject = probe.subjectLabel()
 	}
+	d.auth = probe.authLabel()
 	if den := h.subjectDenial("client|" + probe.limitKey()); den != nil {
 		return 0, nil, den
 	}
-	if den := validPosture(req.Posture, "tnctl", "web-terminal", softwareGateway); den != nil {
+	if den := validPosture(req.Posture, "tnctl", "web-terminal", softwareGateway, api.PostureSoftwareMedia); den != nil {
 		return 0, nil, den
 	}
 
 	// Authorize before revealing anything about the device. A perConn session
-	// has no user yet: each connection is authorized for its own.
-	if !perConn {
+	// has no user yet: each connection is authorized for its own. A media
+	// session has none at all: its token binds it to the device and
+	// serviceDenial to the media services.
+	if !perConn && authKind != authMedia {
 		den, err := h.canOpen(ctx, email, ns, device)
 		if err != nil {
 			h.log.Error("authorization check failed", "ns", ns, "err", err)
@@ -836,7 +865,7 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		return 0, nil, den
 	}
 	d.service = service
-	route := &session{service: service, targetPort: targetPort, svcSpec: spec}
+	route := &session{authKind: authKind, service: service, targetPort: targetPort, svcSpec: spec}
 	if den := serviceDenial(route, eff.Policy, false, false); den != nil {
 		return 0, nil, den
 	}
@@ -887,7 +916,7 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	}
 	// The org gate too: a placement or document change in the window is not
 	// seen by orgEnforce (the session was not registered yet).
-	if !perConn && h.cfg.OrgGateMode == OrgGateEnforce {
+	if !perConn && authKind != authMedia && h.cfg.OrgGateMode == OrgGateEnforce {
 		if ok, reason := h.orgEval(email, ns, device); !ok {
 			h.met.orgGate.WithLabelValues(OrgGateEnforce, "deny", reason).Inc()
 			h.endSession(s, reason)
@@ -918,6 +947,30 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		SplicePort: api.HubSplicePort, TargetPort: targetPort, Service: service, SSHHostKeys: slices.Clone(dev.hostKeys),
 		P2P: grant,
 	}, nil
+}
+
+// mediaRequestDenial checks the shape of a media dialer's request: Direct, no
+// plane B, no delegation, no raw port, and a service other than ssh.
+func mediaRequestDenial(req api.ClientSessionRequest) *denial {
+	switch {
+	case req.OnBehalfOf != "", !req.Direct, req.P2P != nil, req.Port != 0:
+		return deny(api.ReasonForbidden, "a media session must be direct, without delegation or a raw port")
+	case !svc.ValidID(req.Service), req.Service == api.ServiceSSHID:
+		return deny(api.ReasonForbidden, "not a media service")
+	}
+	return nil
+}
+
+// mediaBotDenial refuses media sessions to a TeknoirBot: a tb- device name or
+// a flags entry that names a bot (the signals botCover uses).
+func (h *Hub) mediaBotDenial(ns, device string) *denial {
+	if strings.HasPrefix(device, api.BotDevicePrefix) {
+		return deny(api.ReasonForbidden, "media sessions are not available for a TeknoirBot")
+	}
+	if entry, ok := h.deps.Flags.Flags(ns, device); ok && entry.Bot != "" {
+		return deny(api.ReasonForbidden, "media sessions are not available for a TeknoirBot")
+	}
+	return nil
 }
 
 // capExpiry limits a session expiry to tokenExp+grace (Keycloak users).

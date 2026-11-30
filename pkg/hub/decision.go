@@ -25,6 +25,9 @@ type dctx struct {
 	tokenAudience string
 	// internal is true for requests served on api.HubInternalPort.
 	internal bool
+	// auth is the auth label of a client session (session.authLabel) once
+	// known; denials with it count in wghub_client_denials_total.
+	auth string
 }
 
 const (
@@ -45,6 +48,9 @@ func (h *Hub) noteUserToken(d *dctx, op string, legacy bool) {
 // log writes the single decision line of a request and counts it.
 func (h *Hub) logDecision(d *dctx, decision, reason, detail string) {
 	h.met.decisions.WithLabelValues(d.op, decision, reason).Inc()
+	if decision == "deny" && d.auth != "" {
+		h.met.clientDenials.WithLabelValues(d.auth, d.op, reason).Inc()
+	}
 	lvl := slog.LevelInfo
 	if decision == "deny" {
 		lvl = slog.LevelWarn
@@ -62,6 +68,9 @@ func (h *Hub) logDecision(d *dctx, decision, reason, detail string) {
 	}
 	if d.service != "" {
 		attrs = append(attrs, slog.String("service", d.service))
+	}
+	if d.auth != "" {
+		attrs = append(attrs, slog.String("auth", d.auth))
 	}
 	if d.tokenAudience != "" {
 		attrs = append(attrs, slog.String("token_audience", d.tokenAudience))

@@ -20,6 +20,12 @@ const (
 	authDevice   = "device"
 	authKeycloak = "keycloak"
 	authSA       = "sa"
+	// authMedia: a media dialer (api.PostureSoftwareMedia) with a token for
+	// api.MediaTokenAudience of its own api.MediaSAPrefix service account. It
+	// has no user: it reaches only services the policy currently marks Media
+	// (serviceDenial), Direct and without plane B, and the hub runs no
+	// SubjectAccessReview and no org gate for it (Backstage is the viewer gate).
+	authMedia = "media"
 )
 
 // devKey identifies a device.
@@ -36,7 +42,7 @@ type session struct {
 	device   string
 	// subject is the device sub "<ns>/<device>" or the user's email.
 	subject string
-	// saName is the delegating service account (authSA only).
+	// saName is the delegating (authSA) or media (authMedia) service account.
 	saName     string
 	wgKey      wgkey.PublicKey
 	wgKeyB64   string
@@ -122,6 +128,9 @@ func (s *session) key() devKey { return devKey{s.ns, s.device} }
 // Delegated sessions are keyed by the service account AND the asserted email,
 // so one terminal token cannot multiply its budget by naming other members.
 func (s *session) limitKey() string {
+	if s.authKind == authMedia {
+		return "sa-media:" + s.saName
+	}
 	if s.perConn {
 		return "sa-gateway:" + s.saName
 	}
@@ -133,6 +142,9 @@ func (s *session) limitKey() string {
 
 // subjectLabel is the log form of the subject.
 func (s *session) subjectLabel() string {
+	if s.authKind == authMedia {
+		return "media:" + s.saName
+	}
 	if s.perConn {
 		return "sa:" + s.saName
 	}
@@ -140,6 +152,15 @@ func (s *session) subjectLabel() string {
 		return s.subject + " via sa:" + s.saName
 	}
 	return s.subject
+}
+
+// authLabel is the auth label of a client session in metrics and the console:
+// keycloak, sa (delegated user), gateway or media.
+func (s *session) authLabel() string {
+	if s.perConn {
+		return "gateway"
+	}
+	return s.authKind
 }
 
 func (s *session) expiry() time.Time {

@@ -65,6 +65,9 @@ func (h *Hub) handleSplice(ctx context.Context, c net.Conn) {
 		return
 	}
 	d.ns, d.device, d.subject, d.session, d.service = s.ns, s.device, s.subjectLabel(), s.id, s.service
+	if s.kind == api.KindClient {
+		d.auth = s.authLabel()
+	}
 	if s.kind != api.KindClient {
 		d.kind = s.kind
 		closeDenied(api.ReasonForbidden, "only client sessions may connect")
@@ -115,15 +118,24 @@ func (h *Hub) handleSplice(ctx context.Context, c net.Conn) {
 	}()
 	cctx, cancel := context.WithTimeout(ctx, h.cfg.DialTimeout)
 	defer cancel()
-	den, err := h.canOpen(cctx, subject, s.ns, s.device)
-	if err != nil {
-		h.log.Error("authorization check failed", "ns", s.ns, "err", err)
-		closeDenied(api.ReasonInternal, "authorization backend unavailable")
-		return
-	}
-	if den != nil {
-		closeDenied(den.reason, den.msg)
-		return
+	if s.authKind == authMedia {
+		// No user: the media flag (serviceDenial above) and the device
+		// binding of the session's token are the whole authorization.
+		if den := h.mediaBotDenial(s.ns, s.device); den != nil {
+			closeDenied(den.reason, den.msg)
+			return
+		}
+	} else {
+		den, err := h.canOpen(cctx, subject, s.ns, s.device)
+		if err != nil {
+			h.log.Error("authorization check failed", "ns", s.ns, "err", err)
+			closeDenied(api.ReasonInternal, "authorization backend unavailable")
+			return
+		}
+		if den != nil {
+			closeDenied(den.reason, den.msg)
+			return
+		}
 	}
 	dev := h.deviceSession(s.ns, s.device)
 	if dev == nil {
@@ -237,7 +249,8 @@ func (h *Hub) pipe(sc *spliceConn) {
 //     the agent resolves the service itself, validates the target and answers
 //     before a single byte is relayed. For a session delegated by a service
 //     account the end user's email travels as ConnectRequest.As (the agent only
-//     logs it; the SubjectAccessReview for that user ran just before).
+//     logs it; the SubjectAccessReview for that user ran just before). A
+//     media session sends "media:<service account>".
 func (h *Hub) dialAgent(ctx context.Context, s, dev *session, as string) (net.Conn, *denial) {
 	port := s.targetPort
 	viaConnect := s.service != "" && dev.hasCap(api.CapServices)
@@ -252,8 +265,11 @@ func (h *Hub) dialAgent(ctx context.Context, s, dev *session, as string) (net.Co
 		return dc, nil
 	}
 	req := api.ConnectRequest{Service: s.service}
-	if s.authKind == authSA {
+	switch s.authKind {
+	case authSA:
 		req.As = as
+	case authMedia:
+		req.As = "media:" + s.saName
 	}
 	wrapped, resp, err := connectproto.Handshake(dc, req, h.cfg.DialTimeout)
 	if err != nil {

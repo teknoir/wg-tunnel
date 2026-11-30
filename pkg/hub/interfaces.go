@@ -116,6 +116,15 @@ type DelegateVerifier interface {
 	VerifyDelegate(ctx context.Context, token, ns, device string) (SAIdentity, error)
 }
 
+// MediaVerifier is implemented by an SADelegation that also accepts media
+// dialers: a token for api.MediaTokenAudience of a service account named
+// api.MediaSAPrefix+... with the same device binding. Verify and
+// VerifyDelegate must refuse those tokens and names, and VerifyMedia every
+// other one.
+type MediaVerifier interface {
+	VerifyMedia(ctx context.Context, token, ns, device string) (SAIdentity, error)
+}
+
 // Authorizer answers whether a user may open an exec-class session in a
 // teamspace (SubjectAccessReview create pods/exec) and whether the user is a
 // teamspace admin (SubjectAccessReview create rolebindings, the platform's
@@ -164,6 +173,11 @@ type Deps struct {
 	// Status verifies the Backstage service account token of the status
 	// listener (optional: without it StatusHandler refuses everything).
 	Status StatusAuthenticator
+	// BrowserTURN mints TURN credentials of the browser realm (its own
+	// STUNner Gateway and shared secret, never the device secret of TURN) for
+	// the Backstage backend on api.BrowserTURNPath. Optional: without it the
+	// route answers 503 turn_unavailable.
+	BrowserTURN TURNMinter
 	// Tunnel is optional; New creates the wireguard-go tunnel when nil.
 	Tunnel Tunnel
 }
