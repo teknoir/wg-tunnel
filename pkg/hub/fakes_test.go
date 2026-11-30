@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -300,11 +301,71 @@ func (u *fakeUsers) set(token, email string, exp time.Time) {
 type fakeSA struct {
 	mu       sync.Mutex
 	tokens   map[string]string    // token -> sa name
+	media    map[string]bool      // token -> issued for api.MediaTokenAudience
 	bindings map[string][2]string // sa name -> ns, device
+	// mediaCalls counts VerifyMedia calls.
+	mediaCalls int
 }
 
 func newFakeSA() *fakeSA {
-	return &fakeSA{tokens: map[string]string{}, bindings: map[string][2]string{}}
+	return &fakeSA{tokens: map[string]string{}, media: map[string]bool{}, bindings: map[string][2]string{}}
+}
+
+// delegateLocked is the delegation check of Verify and VerifyDelegate: a token
+// for the delegation audience, never a media service account.
+func (f *fakeSA) delegateLocked(token, ns, device string) (SAIdentity, error) {
+	name, ok := f.tokens[token]
+	if !ok || f.media[token] {
+		return SAIdentity{}, ErrUnauthenticated
+	}
+	if strings.HasPrefix(name, api.MediaSAPrefix) {
+		return SAIdentity{}, ErrForbidden
+	}
+	if b := f.bindings[name]; b != [2]string{ns, device} {
+		return SAIdentity{}, ErrForbidden
+	}
+	return SAIdentity{Name: name}, nil
+}
+
+// VerifyMedia makes the fake a MediaVerifier: a media-audience token of a
+// wgm- service account bound to (ns, device).
+func (f *fakeSA) VerifyMedia(_ context.Context, token, ns, device string) (SAIdentity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mediaCalls++
+	name, ok := f.tokens[token]
+	if !ok || !f.media[token] {
+		return SAIdentity{}, ErrUnauthenticated
+	}
+	if !strings.HasPrefix(name, api.MediaSAPrefix) {
+		return SAIdentity{}, ErrForbidden
+	}
+	if b := f.bindings[name]; b != [2]string{ns, device} {
+		return SAIdentity{}, ErrForbidden
+	}
+	return SAIdentity{Name: name}, nil
+}
+
+// addMedia registers a media-audience token of service account name.
+func (f *fakeSA) addMedia(token, name, ns, device string) {
+	f.mu.Lock()
+	f.tokens[token] = name
+	f.media[token] = true
+	f.bindings[name] = [2]string{ns, device}
+	f.mu.Unlock()
+}
+
+// remove deletes a service account (and its tokens).
+func (f *fakeSA) remove(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for t, n := range f.tokens {
+		if n == name {
+			delete(f.tokens, t)
+			delete(f.media, t)
+		}
+	}
+	delete(f.bindings, name)
 }
 
 func (f *fakeSA) Verify(_ context.Context, token, ns, device, onBehalfOf string) (SAIdentity, error) {
@@ -313,14 +374,7 @@ func (f *fakeSA) Verify(_ context.Context, token, ns, device, onBehalfOf string)
 	if !ValidEmail(onBehalfOf) {
 		return SAIdentity{}, ErrForbidden
 	}
-	name, ok := f.tokens[token]
-	if !ok {
-		return SAIdentity{}, ErrUnauthenticated
-	}
-	if b := f.bindings[name]; b != [2]string{ns, device} {
-		return SAIdentity{}, ErrForbidden
-	}
-	return SAIdentity{Name: name}, nil
+	return f.delegateLocked(token, ns, device)
 }
 
 func (f *fakeSA) add(token, name, ns, device string) {
@@ -551,6 +605,8 @@ type fakeOrg struct {
 	mu      sync.Mutex
 	docs    map[string]api.OrgDoc
 	missing map[string]bool
+	// calls counts Doc calls (orgEval is its only caller).
+	calls int
 }
 
 func newFakeOrg() *fakeOrg {
@@ -560,6 +616,7 @@ func newFakeOrg() *fakeOrg {
 func (o *fakeOrg) Doc(ns string) (api.OrgDoc, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.calls++
 	if o.missing[ns] {
 		return api.OrgDoc{}, false
 	}

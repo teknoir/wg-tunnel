@@ -2,7 +2,10 @@ package hub
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -136,11 +139,13 @@ func parseLastHandshake(dump, hexKey string) (t time.Time, ok bool) {
 //	GET  api.StatusDevicePath + "<ns>/<device>"       -> api.DeviceLiveStatus
 //	GET  api.StatusDevicePath + "<ns>/<device>" + api.StatusK3sServicesSuffix -> api.K3sServiceList
 //	POST api.AdminEndSessionPath + "<session id>/end" -> 204
+//	POST api.BrowserTURNPath, api.BrowserTURNRequest  -> api.TURNCredentials (browser realm)
 func (h *Hub) StatusHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+api.StatusDevicePath+"{ns}/{device}", h.statusAuth("status", h.handleDeviceStatus))
 	mux.HandleFunc("GET "+api.StatusDevicePath+"{ns}/{device}"+api.StatusK3sServicesSuffix, h.statusAuth("k3s_services", h.handleK3sServices))
 	mux.HandleFunc("POST "+api.AdminEndSessionPath+"{id}/end", h.statusAuth("admin_end", h.handleAdminEnd))
+	mux.HandleFunc("POST "+api.BrowserTURNPath, h.statusAuth("turn_browser", h.handleBrowserTURN))
 	mux.HandleFunc(api.HealthzPath, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
@@ -290,8 +295,11 @@ func (s *session) info() api.ClientSessionInfo {
 		sort.Strings(list)
 		subject = strings.Join(list, ", ")
 	}
+	if s.authKind == authMedia {
+		subject = s.subjectLabel()
+	}
 	return api.ClientSessionInfo{
-		ID: s.id, Subject: subject, Service: s.service, Software: s.posture.Software,
+		ID: s.id, Kind: s.authLabel(), Subject: subject, Service: s.service, Software: s.posture.Software,
 		Path: path, Since: s.createdAt.UTC(), BytesIn: s.bytesIn.Load(), BytesOut: s.bytesOut.Load(),
 	}
 }
@@ -321,5 +329,52 @@ func (h *Hub) handleAdminEnd(w http.ResponseWriter, r *http.Request, d *dctx, us
 		slog.String("subject", s.subjectLabel()), slog.String("session", s.id), slog.String("remote", d.remote),
 		slog.String("service", s.service), slog.String("requester", requester), slog.String("via", user))
 	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// maxBrowserTURNBody bounds the body of a browser TURN request.
+const maxBrowserTURNBody = 4 << 10
+
+// handleBrowserTURN mints TURN credentials of the browser realm for a viewer
+// in a teamspace. The Backstage backend calls it only after its own viewer
+// checks; the hub knows no user here, so the TURN user is
+// "browser/<ns>/<16 hex random>" (no PII) and the end user (X-Ztna-Requester)
+// goes to the audit line only. The password is never logged.
+func (h *Hub) handleBrowserTURN(w http.ResponseWriter, r *http.Request, d *dctx, user string) *denial {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBrowserTURNBody))
+	if err != nil {
+		return deny(api.ReasonBadRequest, "unreadable or oversized body")
+	}
+	var req api.BrowserTURNRequest
+	if den := decodeJSON(body, &req); den != nil {
+		return den
+	}
+	if !validLabel(req.Namespace) {
+		return deny(api.ReasonBadRequest, "invalid namespace")
+	}
+	d.ns = req.Namespace
+	if h.deps.BrowserTURN == nil {
+		return &denial{status: http.StatusServiceUnavailable, reason: api.ReasonTURNUnavailable, msg: "browser TURN is not configured"}
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return deny(api.ReasonInternal, "internal error")
+	}
+	cred, err := h.deps.BrowserTURN.Mint("browser/"+req.Namespace, hex.EncodeToString(b[:]))
+	if err != nil {
+		h.log.Error("minting browser TURN credentials failed", "err", err)
+		return &denial{status: http.StatusServiceUnavailable, reason: api.ReasonTURNUnavailable, msg: "browser TURN credentials unavailable"}
+	}
+	requester := r.Header.Get(api.StatusRequesterHeader)
+	if !ValidEmail(requester) {
+		requester = "unknown"
+	}
+	h.met.decisions.WithLabelValues(d.op, "allow", "ok").Inc()
+	h.log.LogAttrs(context.Background(), slog.LevelInfo, "decision",
+		slog.String("op", d.op), slog.String("decision", "allow"), slog.String("reason", "ok"),
+		slog.String("ns", req.Namespace), slog.String("turn_user", cred.Username),
+		slog.Time("expires_at", cred.ExpiresAt), slog.String("requester", requester),
+		slog.String("via", user), slog.String("remote", d.remote))
+	writeJSON(w, http.StatusOK, cred)
 	return nil
 }

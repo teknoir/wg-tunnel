@@ -71,6 +71,9 @@ func ValidateSpec(s api.ServiceSpec) error {
 	if s.Web && s.Protocol != api.ProtocolHTTP {
 		return fmt.Errorf("service %s: only http services can be published as web", s.ID)
 	}
+	if s.Media && (s.Kind != api.ServiceKindInternal || s.Protocol != api.ProtocolTCP || s.Web || s.ID == api.ServiceSSHID) {
+		return fmt.Errorf("service %s: a media service must be an internal tcp service that is not web or ssh", s.ID)
+	}
 	switch s.Kind {
 	case api.ServiceKindSSH:
 		if s.ID != api.ServiceSSHID {
@@ -161,7 +164,8 @@ func Sanitize(in []api.ServiceSpec) (out []api.ServiceSpec, dropped []error) {
 }
 
 // Equivalent reports whether two specs reach the same place in the same way
-// (description and the web flag do not matter to an open connection).
+// (description and the web and media flags do not matter to an open
+// connection; the hub checks Media per session kind, see hub serviceDenial).
 func Equivalent(a, b api.ServiceSpec) bool {
 	return a.ID == b.ID && a.Kind == b.Kind && a.Target == b.Target && a.Port == b.Port && a.Protocol == b.Protocol
 }

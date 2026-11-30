@@ -5,6 +5,7 @@ package hubtest
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -291,20 +292,69 @@ func (a *Authz) SetAdmin(email, ns string, ok bool) {
 	a.mu.Unlock()
 }
 
-// SA is a hub.SADelegation (and hub.DelegateVerifier): delegating service
-// accounts of the hub namespace, each bound to one device.
+// SA is a hub.SADelegation (and hub.DelegateVerifier, hub.MediaVerifier):
+// delegating and media service accounts of the hub namespace, each bound to
+// one device. Tokens added with AddMedia carry the media audience; the others
+// the delegation audience.
 type SA struct {
 	mu       sync.Mutex
 	tokens   map[string]string    // token -> service account name
+	media    map[string]bool      // token -> issued for api.MediaTokenAudience
 	bindings map[string][2]string // name -> namespace, device
+	// MediaCalls counts VerifyMedia calls.
+	MediaCalls int
 }
 
 var (
 	_ hub.SADelegation     = (*SA)(nil)
 	_ hub.DelegateVerifier = (*SA)(nil)
+	_ hub.MediaVerifier    = (*SA)(nil)
 )
 
-func NewSA() *SA { return &SA{tokens: map[string]string{}, bindings: map[string][2]string{}} }
+func NewSA() *SA {
+	return &SA{tokens: map[string]string{}, media: map[string]bool{}, bindings: map[string][2]string{}}
+}
+
+// AddMedia registers a token for api.MediaTokenAudience of the service
+// account name bound to (ns, device).
+func (s *SA) AddMedia(token, name, ns, device string) {
+	s.mu.Lock()
+	s.tokens[token] = name
+	s.media[token] = true
+	s.bindings[name] = [2]string{ns, device}
+	s.mu.Unlock()
+}
+
+// Remove deletes the service account name and all its tokens.
+func (s *SA) Remove(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for t, n := range s.tokens {
+		if n == name {
+			delete(s.tokens, t)
+			delete(s.media, t)
+		}
+	}
+	delete(s.bindings, name)
+}
+
+// VerifyMedia implements hub.MediaVerifier.
+func (s *SA) VerifyMedia(_ context.Context, token, ns, device string) (hub.SAIdentity, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.MediaCalls++
+	name, ok := s.tokens[token]
+	if !ok || !s.media[token] {
+		return hub.SAIdentity{}, hub.ErrUnauthenticated // wrong audience
+	}
+	if !strings.HasPrefix(name, api.MediaSAPrefix) {
+		return hub.SAIdentity{}, hub.ErrForbidden
+	}
+	if s.bindings[name] != [2]string{ns, device} {
+		return hub.SAIdentity{}, hub.ErrForbidden
+	}
+	return hub.SAIdentity{Name: name}, nil
+}
 
 // Add registers a service account token bound to (ns, device).
 func (s *SA) Add(token, name, ns, device string) {
@@ -325,8 +375,11 @@ func (s *SA) VerifyDelegate(_ context.Context, token, ns, device string) (hub.SA
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	name, ok := s.tokens[token]
-	if !ok {
-		return hub.SAIdentity{}, hub.ErrUnauthenticated
+	if !ok || s.media[token] {
+		return hub.SAIdentity{}, hub.ErrUnauthenticated // unknown, or the media audience
+	}
+	if strings.HasPrefix(name, api.MediaSAPrefix) {
+		return hub.SAIdentity{}, hub.ErrForbidden
 	}
 	if s.bindings[name] != [2]string{ns, device} {
 		return hub.SAIdentity{}, hub.ErrForbidden

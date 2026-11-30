@@ -79,3 +79,48 @@ func TestSetAndSanitize(t *testing.T) {
 		t.Fatal("Equivalent")
 	}
 }
+
+func TestValidateSpecMedia(t *testing.T) {
+	live := api.ServiceSpec{ID: api.ServiceNVRLiveID, Kind: api.ServiceKindInternal, Target: "nvr-live.default", Port: 8554, Protocol: api.ProtocolTCP, Media: true}
+	tests := []struct {
+		name string
+		mod  func(*api.ServiceSpec)
+		ok   bool
+	}{
+		{"internal tcp ok", func(*api.ServiceSpec) {}, true},
+		{"web", func(s *api.ServiceSpec) { s.Protocol, s.Web = api.ProtocolHTTP, true }, false},
+		{"http", func(s *api.ServiceSpec) { s.Protocol = api.ProtocolHTTP }, false},
+		{"ssh kind", func(s *api.ServiceSpec) {
+			*s = api.ServiceSpec{ID: "ssh", Kind: api.ServiceKindSSH, Protocol: api.ProtocolTCP, Media: true}
+		}, false},
+		{"ssh id internal", func(s *api.ServiceSpec) { s.ID = api.ServiceSSHID }, false},
+		{"external", func(s *api.ServiceSpec) { s.Kind, s.Target = api.ServiceKindExternal, "10.0.0.5" }, false},
+		{"not media http ok", func(s *api.ServiceSpec) { s.Media, s.Protocol = false, api.ProtocolHTTP }, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := live
+			tc.mod(&s)
+			err := ValidateSpec(s)
+			if tc.ok != (err == nil) {
+				t.Fatalf("ValidateSpec(%+v) = %v, want ok=%v", s, err, tc.ok)
+			}
+			if !tc.ok && s.Media && !strings.Contains(err.Error(), "media") && s.Kind != api.ServiceKindSSH {
+				t.Fatalf("error %v does not name the media rule", err)
+			}
+		})
+	}
+
+	bad := live
+	bad.ID, bad.Kind, bad.Target = "cam", api.ServiceKindExternal, "10.0.0.5"
+	out, dropped := Sanitize([]api.ServiceSpec{live, bad})
+	if len(out) != 1 || out[0].ID != live.ID || !out[0].Media || len(dropped) != 1 {
+		t.Fatalf("Sanitize = %+v, dropped %v; want only the valid media spec", out, dropped)
+	}
+	// The media flag does not change what a connection reaches.
+	plain := live
+	plain.Media = false
+	if !Equivalent(live, plain) || !Same([]api.ServiceSpec{live}, []api.ServiceSpec{plain}) {
+		t.Fatal("Equivalent/Same must ignore the media flag")
+	}
+}

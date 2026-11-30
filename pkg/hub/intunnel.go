@@ -89,6 +89,9 @@ func (h *Hub) wrapTunnel(op string, fn tunnelFunc) http.HandlerFunc {
 			return
 		}
 		d.kind, d.ns, d.device, d.subject, d.session = s.kind, s.ns, s.device, s.subjectLabel(), s.id
+		if s.kind == api.KindClient {
+			d.auth = s.authLabel()
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 		if err != nil {
 			h.writeDenial(w, d, deny(api.ReasonBadRequest, "unreadable or oversized body"))
@@ -184,6 +187,21 @@ func (h *Hub) handleRenew(ctx context.Context, r *http.Request, body []byte, s *
 		if sa.Name != s.saName {
 			return 0, nil, deny(api.ReasonUnauthenticated, "credential does not belong to this session")
 		}
+	case authMedia:
+		mv, ok := h.deps.SA.(MediaVerifier)
+		if !ok {
+			return 0, nil, deny(api.ReasonForbidden, "media sessions are not enabled")
+		}
+		sa, err := mv.VerifyMedia(ctx, tok, s.ns, s.device)
+		if err != nil {
+			return 0, nil, asDenial(err)
+		}
+		if sa.Name != s.saName {
+			return 0, nil, deny(api.ReasonUnauthenticated, "credential does not belong to this session")
+		}
+		if den := h.mediaBotDenial(s.ns, s.device); den != nil {
+			return 0, nil, den
+		}
 	default:
 		return 0, nil, deny(api.ReasonInternal, "unknown session kind")
 	}
@@ -201,7 +219,7 @@ func (h *Hub) handleRenew(ctx context.Context, r *http.Request, body []byte, s *
 			case h.recheck <- struct{}{}:
 			default:
 			}
-		} else {
+		} else if s.authKind != authMedia { // media: serviceDenialLive below is the check
 			den, err := h.canOpen(ctx, s.subject, s.ns, s.device)
 			if err != nil {
 				h.log.Error("authorization check failed", "ns", s.ns, "err", err)

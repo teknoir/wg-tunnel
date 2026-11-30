@@ -73,8 +73,22 @@ func (s *session) servicesOf() []api.ServiceSpec {
 //   - ssh: implicit for a services-v1 agent; for a phase-1 agent it is port 22
 //     and must be in AllowedPorts;
 //   - any other service: it must still exist in the policy with the same
-//     target, and the agent must speak services-v1.
+//     target, and the agent must speak services-v1;
+//   - a media session (authMedia) reaches only a policy service that is Media
+//     now: never a raw port, never ssh, never a service whose flag was cleared.
+//
+// It is the one choke point for the media flag: session create, every
+// connection, every renewal and the enforcer all call it.
 func serviceDenial(s *session, pol api.PolicyEntry, agentKnown, devSvc bool) *denial {
+	if s.authKind == authMedia {
+		if s.service == "" || s.service == api.ServiceSSHID {
+			return deny(api.ReasonForbidden, "not a media service")
+		}
+		if cur, ok := svc.Find(policyServices(pol), s.service); ok && !cur.Media {
+			return deny(api.ReasonForbidden, "not a media service")
+		}
+		// A service that is gone or redefined is refused below like any other.
+	}
 	switch s.service {
 	case "":
 		if !portAllowed(pol.AllowedPorts, s.targetPort) {
