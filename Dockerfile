@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     set -eu; \
     export GOOS="${TARGETOS}" GOARCH="${TARGETARCH}"; \
     if [ "${TARGETARCH}" = "arm" ]; then export GOARM="${TARGETVARIANT#v}"; fi; \
-    for cmd in wg-hub wg-agent wg-gateway; do \
+    for cmd in wg-hub wg-agent wg-gateway wg-media-dialer; do \
       go build -trimpath \
         -ldflags "-s -w -X github.com/teknoir/wg-tunnel/pkg/version.Version=${VERSION}" \
         -o "/out/${cmd}" "./cmd/${cmd}"; \
@@ -55,9 +55,12 @@ CMD ["run"]
 
 # wg-gateway: the web gateway, second container of the per-device wgt- pod.
 # Unprivileged, no shell, no capabilities; serves HTTP on TCP 8090. It reaches
-# the hub over UDP (WireGuard, direct) and TCP 8081.
+# the hub over UDP (WireGuard, direct) and TCP 8081. The image also carries
+# wg-media-dialer, the media plane of a live device (RTSP on TCP 8554, health
+# and metrics on TCP 8096).
 FROM ${BASE_IMAGE} AS wg-gateway
 COPY --from=build /out/wg-gateway /usr/local/bin/wg-gateway
+COPY --from=build /out/wg-media-dialer /usr/local/bin/wg-media-dialer
 USER 65532:65532
-EXPOSE 8090
+EXPOSE 8090 8554 8096
 ENTRYPOINT ["/usr/local/bin/wg-gateway"]
