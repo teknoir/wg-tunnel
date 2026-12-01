@@ -27,6 +27,9 @@ annotations `ztna.teknoir.org/*`, and the `ztna-*` ConfigMaps and images.
 - `cmd/wg-gateway`: web gateway of a device (second container of the per-device
   `wgt-` pod): an HTTP reverse proxy that publishes the device's web services to
   browsers through the ingress, over the tunnel.
+- `cmd/wg-media-dialer`: media plane of a live device (one pod per device): it
+  accepts RTSP on TCP 8554 and splices every connection through one shared
+  media hub session to the device's `nvr-live` service.
 - `cmd/wg-connect`: stdio proxy for `ssh -o ProxyCommand=...` (WG web terminal).
 - `pkg/wgclient`: client library used by `tnctl ssh`, `tnctl port-forward` and `tnctl ansible`.
 - `pkg/api`: the wire contract (standard library only).
@@ -812,6 +815,33 @@ status, bytes, outcome); headers, cookies and tokens are never logged.
 
 Known parity risk with the legacy tunnels: the device's JavaScript runs on a
 host that is same-site with Backstage.
+
+## wg-media-dialer
+
+`pkg/mediadialer` is the package, `cmd/wg-media-dialer` its main. Flags:
+`--namespace NS --device D [--hub-url URL] [--service nvr-live]
+[--token-file /var/run/ztna-media/token] [--listen :8554] [--health :8096]`
+(`--hub-url` defaults to `http://wg-hub.teknoir-ztna.svc.cluster.local:8081`;
+`--idle-close` 60s, `--dial-timeout` 10s, `--log-level`).
+
+The binary ships in the `ghcr.io/teknoir/wg-gateway` image (the wg-gateway
+stage also carries `wg-media-dialer`), whose ENTRYPOINT is `wg-gateway`: the
+pod must set `command: ["/usr/local/bin/wg-media-dialer"]`. The image exposes
+8090 (wg-gateway), 8554 (RTSP) and 8096 (health and metrics).
+
+One pod per live device (ServiceAccount `wgm-<hash>`, projected token with
+audience `teknoir-ztna-media`). Every accepted TCP connection (RTSP from a
+mediamtx relay) is spliced through ONE shared hub session of the media kind
+(`Direct`, internal API, posture `media-dialer`) to the device's `nvr-live`
+service; the hub authorizes the session once and each spliced stream is
+independent. The session is created lazily on the first connection, shared by
+concurrent accepts (single-flight), dropped when the hub ends it or when a
+dial through it fails (which also ends its live streams: the tunnel is broken),
+and closed after `--idle-close` with no connections; a failed create is remembered for 2 s
+so a burst does not hammer the hub. The token file is re-read on every create.
+`/healthz` answers once the listener is bound (it does not need the hub);
+`/metrics` serves `wg_media_dialer_conns` and
+`wg_media_dialer_sessions_total{result}`.
 
 ## wg-connect
 
