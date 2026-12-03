@@ -67,6 +67,9 @@ func (h *Hub) handleSplice(ctx context.Context, c net.Conn) {
 	d.ns, d.device, d.subject, d.session, d.service = s.ns, s.device, s.subjectLabel(), s.id, s.service
 	if s.kind == api.KindClient {
 		d.auth = s.authLabel()
+		if s.authKind == authBot {
+			d.bot, d.creator = s.botLabel(), s.subject
+		}
 	}
 	if s.kind != api.KindClient {
 		d.kind = s.kind
@@ -126,6 +129,21 @@ func (h *Hub) handleSplice(ctx context.Context, c net.Conn) {
 			return
 		}
 	} else {
+		// A session of a bot that the end route ended (its generation moved)
+		// must not connect; the end route already ended the sessions it saw.
+		if s.authKind == authBot && (h.tickets == nil || h.tickets.generation(s.botNS, s.botName) != s.botGen) {
+			if h.endSessionGrace(s, h.selfEndGrace()) {
+				h.met.revocations.WithLabelValues(api.ReasonBotAccess).Inc()
+			}
+			closeDenied(api.ReasonBotAccess, "the TeknoirBot's sessions were ended")
+			return
+		}
+		// A bot's own access is re-checked with its creator's (botLive reads
+		// the flags and policy stores only, no Kubernetes call).
+		if s.authKind == authBot && !h.botLive(s) {
+			closeDenied(api.ReasonBotAccess, "this TeknoirBot is not at Act as me")
+			return
+		}
 		den, err := h.canOpen(cctx, subject, s.ns, s.device)
 		if err != nil {
 			h.log.Error("authorization check failed", "ns", s.ns, "err", err)

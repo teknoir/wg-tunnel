@@ -19,6 +19,7 @@ type metrics struct {
 	bytes       *prometheus.CounterVec
 	orgGate     *prometheus.CounterVec
 	botCover    *prometheus.CounterVec
+	botSessions *prometheus.CounterVec
 
 	leader          prometheus.Gauge
 	handovers       *prometheus.CounterVec
@@ -59,6 +60,9 @@ func newMetrics() *metrics {
 		botCover: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "wghub_bot_cover_total", Help: "TeknoirBot cover rule decisions by decision (creator, admin, deny, unknown).",
 		}, []string{"decision"}),
+		botSessions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "wghub_bot_sessions_total", Help: "TeknoirBot client sessions: created: sessions admitted; renewed: renewals accepted; denied: refused bot-ticket requests (create, renew, connect, including invalid tickets); ended: bot sessions that ended for any reason.",
+		}, []string{"decision"}),
 		leader: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "wghub_leader", Help: "1 while this replica serves (it holds the lease, or leader election is off), 0 on a hot standby.",
 		}),
@@ -82,9 +86,13 @@ func newMetrics() *metrics {
 		}, []string{"auth", "op", "reason"}),
 	}
 	m.reg.MustRegister(m.sessions, m.creates, m.decisions, m.revocations, m.conns, m.connsTotal, m.bytes, m.orgGate,
-		m.botCover, m.leader, m.handovers, m.handoverNotices, m.rolePatchErrors, m.userTokens, m.clientSessions, m.clientDenials)
-	for _, a := range []string{authKeycloak, authSA, "gateway", authMedia} {
+		m.botCover, m.botSessions, m.leader, m.handovers, m.handoverNotices, m.rolePatchErrors, m.userTokens,
+		m.clientSessions, m.clientDenials)
+	for _, a := range []string{authKeycloak, authSA, "gateway", authMedia, authBot} {
 		m.clientSessions.WithLabelValues(a).Set(0)
+	}
+	for _, d := range []string{"created", "renewed", "denied", "ended"} {
+		m.botSessions.WithLabelValues(d)
 	}
 	// Make zero series visible.
 	m.sessions.WithLabelValues("device").Set(0)

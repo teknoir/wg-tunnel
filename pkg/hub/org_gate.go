@@ -28,6 +28,9 @@ func orgDenial(reason string) *denial {
 // rule (in every org-gate mode), then the org gate. A nil denial means allowed;
 // an error is an unavailable authorizer (the caller fails closed as before).
 func (h *Hub) canOpen(ctx context.Context, email, ns, device string) (*denial, error) {
+	if h.testHookCanOpen != nil {
+		h.testHookCanOpen()
+	}
 	if !ValidEmail(email) {
 		return deny(api.ReasonForbidden, "no access to this teamspace"), nil
 	}

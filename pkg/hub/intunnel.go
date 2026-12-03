@@ -91,6 +91,9 @@ func (h *Hub) wrapTunnel(op string, fn tunnelFunc) http.HandlerFunc {
 		d.kind, d.ns, d.device, d.subject, d.session = s.kind, s.ns, s.device, s.subjectLabel(), s.id
 		if s.kind == api.KindClient {
 			d.auth = s.authLabel()
+			if s.authKind == authBot {
+				d.bot, d.creator = s.botLabel(), s.subject
+			}
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 		if err != nil {
@@ -202,6 +205,35 @@ func (h *Hub) handleRenew(ctx context.Context, r *http.Request, body []byte, s *
 		if den := h.mediaBotDenial(s.ns, s.device); den != nil {
 			return 0, nil, den
 		}
+	case authBot:
+		// A bot renewal needs a fresh single-use ticket, bound to this session,
+		// and redeemed whatever follows. Its expiry then carries the session
+		// forward: without that, the first ticket's expiry + the TTL would end
+		// a bot session about 4 minutes after it was created.
+		if !h.cfg.BotClients {
+			return 0, nil, deny(api.ReasonBotClientsOff, "bot client sessions are off")
+		}
+		// A planned handover keeps this hub serving in-tunnel renewals after
+		// SetLeading(false), but Backstage mints on the new leader, so the
+		// ticket would be unknown here. Do not spend it and do not tear the
+		// session down: the client retries and reaches the new leader.
+		if !h.Leading() {
+			return 0, nil, denyUnavailable("hub standby")
+		}
+		// The end route (handleBotEnd) ended this bot's sessions and bumped its
+		// end generation; a session of an older generation must not renew.
+		if h.tickets == nil || h.tickets.generation(s.botNS, s.botName) != s.botGen {
+			return 0, nil, deny(api.ReasonBotAccess, "the TeknoirBot's sessions were ended")
+		}
+		ticket, _, ok := h.tickets.redeem(tok)
+		if !ok {
+			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
+		}
+		if ticket.ns != s.ns || ticket.bot != s.botName || ticket.device != s.device ||
+			ticket.serviceKey != s.botSvcKey || ticket.wgPublicKey != s.wgKeyB64 || ticket.creator != s.subject {
+			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
+		}
+		tokenExp = ticket.mintedAt // as at create: last mint + SessionTTL (design D6)
 	default:
 		return 0, nil, deny(api.ReasonInternal, "unknown session kind")
 	}
@@ -220,6 +252,9 @@ func (h *Hub) handleRenew(ctx context.Context, r *http.Request, body []byte, s *
 			default:
 			}
 		} else if s.authKind != authMedia { // media: serviceDenialLive below is the check
+			if s.authKind == authBot && !h.botLive(s) {
+				return 0, nil, deny(api.ReasonBotAccess, "this TeknoirBot is not at Act as me")
+			}
 			den, err := h.canOpen(ctx, s.subject, s.ns, s.device)
 			if err != nil {
 				h.log.Error("authorization check failed", "ns", s.ns, "err", err)
@@ -273,6 +308,9 @@ func (h *Hub) handleRenew(ctx context.Context, r *http.Request, body []byte, s *
 			s.mu.Unlock()
 			resp.TURN = turn
 		}
+	}
+	if s.authKind == authBot {
+		h.met.botSessions.WithLabelValues("renewed").Inc()
 	}
 	return http.StatusOK, resp, nil
 }

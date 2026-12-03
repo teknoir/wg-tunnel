@@ -37,6 +37,11 @@ var reasonStatus = map[string]int{
 	api.ReasonBadRequest:      http.StatusBadRequest,
 	api.ReasonInternal:        http.StatusInternalServerError,
 	api.ReasonTURNUnavailable: http.StatusServiceUnavailable,
+	// Bot client sessions: the kill switch is "not found", a spent or foreign
+	// ticket is "unauthenticated", and a bot that may not act is "forbidden".
+	api.ReasonBotClientsOff: http.StatusNotFound,
+	api.ReasonTicketInvalid: http.StatusUnauthorized,
+	api.ReasonBotAccess:     http.StatusForbidden,
 }
 
 // ErrMissingAudience is returned by the Keycloak verifier in enforce mode for a
@@ -105,6 +110,10 @@ func denyUnavailable(msg string) *denial {
 	return &denial{status: http.StatusServiceUnavailable, reason: api.ReasonInternal, msg: msg}
 }
 
+// denyTearsDown reports whether a denial ends the session it was presented to.
+// The bot reasons (bot_clients_off, ticket_invalid, bot_access) do: the kill
+// switch is off, or the ticket is spent or wrong, so every retry is refused;
+// they are therefore not listed here.
 func denyTearsDown(reason string) bool {
 	switch reason {
 	case api.ReasonRateLimited, api.ReasonBadRequest, api.ReasonInternal, api.ReasonSessionLimit:

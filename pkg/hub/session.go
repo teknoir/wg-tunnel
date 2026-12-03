@@ -26,6 +26,12 @@ const (
 	// (serviceDenial), Direct and without plane B, and the hub runs no
 	// SubjectAccessReview and no org gate for it (Backstage is the viewer gate).
 	authMedia = "media"
+	// authBot: a TeknoirBot acting as its creator (access "creator"). It
+	// redeemed a single-use bot ticket minted by the Backstage backend on the
+	// status listener, and every renewal redeems a fresh one; the session's
+	// subject is the creator, so the ordinary checks apply to the creator's
+	// live rights, under the bot's own limit key.
+	authBot = "bot"
 )
 
 // devKey identifies a device.
@@ -40,16 +46,24 @@ type session struct {
 	authKind string
 	ns       string
 	device   string
-	// subject is the device sub "<ns>/<device>" or the user's email.
+	// subject is the device sub "<ns>/<device>" or the user's email (for a bot
+	// session: the creator's email).
 	subject string
 	// saName is the delegating (authSA) or media (authMedia) service account.
-	saName     string
-	wgKey      wgkey.PublicKey
-	wgKeyB64   string
-	ip         netip.Addr
-	createdAt  time.Time
-	targetPort int
-	hostKeys   []string
+	saName string
+	// botNS and botName identify the TeknoirBot an authBot session acts for
+	// (botName without the "tb-" prefix); botSvcKey is the normalised service
+	// its ticket was minted for (see botServiceKey); botGen is the bot's end
+	// generation when the ticket was redeemed, so a later end route (which
+	// bumps the generation) is visible at renew and connect.
+	botNS, botName, botSvcKey string
+	botGen                    uint64
+	wgKey                     wgkey.PublicKey
+	wgKeyB64                  string
+	ip                        netip.Addr
+	createdAt                 time.Time
+	targetPort                int
+	hostKeys                  []string
 	// generation, epoch and fingerprint identify the device identity (pin)
 	// that created a device session; ports is the allowed-port set the agent
 	// was told to expose. A change of any of them ends the session.
@@ -127,7 +141,11 @@ func (s *session) key() devKey { return devKey{s.ns, s.device} }
 // limitKey is the subject the per-user quotas and rate limits count against.
 // Delegated sessions are keyed by the service account AND the asserted email,
 // so one terminal token cannot multiply its budget by naming other members.
+// A bot session has a key of its own, so it never spends its creator's budget.
 func (s *session) limitKey() string {
+	if s.authKind == authBot {
+		return "bot:" + s.botLabel()
+	}
 	if s.authKind == authMedia {
 		return "sa-media:" + s.saName
 	}
@@ -140,8 +158,14 @@ func (s *session) limitKey() string {
 	return s.subject
 }
 
+// botLabel is the "<ns>/<bot>" form of the bot a session acts for.
+func (s *session) botLabel() string { return s.botNS + "/" + s.botName }
+
 // subjectLabel is the log form of the subject.
 func (s *session) subjectLabel() string {
+	if s.authKind == authBot {
+		return s.subject + " via bot:" + s.botLabel()
+	}
 	if s.authKind == authMedia {
 		return "media:" + s.saName
 	}
@@ -155,7 +179,7 @@ func (s *session) subjectLabel() string {
 }
 
 // authLabel is the auth label of a client session in metrics and the console:
-// keycloak, sa (delegated user), gateway or media.
+// keycloak, sa (delegated user), gateway, media or bot.
 func (s *session) authLabel() string {
 	if s.perConn {
 		return "gateway"

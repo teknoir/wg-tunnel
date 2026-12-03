@@ -241,6 +241,12 @@ func (h *Hub) endSessionNotice(s *session, grace time.Duration, n *api.RevokeNot
 	}
 	h.detachLocked(s)
 	h.mu.Unlock()
+	// The one place a session actually ends, whatever the cause (end route,
+	// botEnforce, a denied renewal or connect, close, expiry, reap). Close() at
+	// shutdown detaches without counting.
+	if s.authKind == authBot {
+		h.met.botSessions.WithLabelValues("ended").Inc()
+	}
 	h.p2pClientGone(s)
 	h.p2pDeviceGone(s, false)
 	var hold chan struct{}
