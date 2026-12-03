@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,6 +90,11 @@ type Config struct {
 	// OrgGateMode is "enforce" (default), "audit" (log and count what the org
 	// gate would deny, allow) or "off" (ORG_GATE_MODE).
 	OrgGateMode string
+
+	// BotClients enables bot client sessions (BOT_CLIENTS): the status
+	// listener mints single-use bot tickets and the outside API redeems them.
+	// It is a kill switch for the whole feature and defaults to off.
+	BotClients bool
 
 	Logger *slog.Logger
 	Now    func() time.Time
@@ -174,6 +180,9 @@ type Hub struct {
 	renewLimit *limiter
 	replay     *replayCache
 	nonces     *nonceStore
+	// tickets holds the single-use bot tickets minted on the status listener
+	// (leader memory only; a handover loses them, which is safe).
+	tickets *botTickets
 
 	// mu guards the session registry below.
 	mu      sync.Mutex
@@ -269,6 +278,7 @@ func New(cfg Config, deps Deps) (*Hub, error) {
 		renewLimit:  newLimiter(0.5, 5, 50000, cfg.Now),
 		replay:      newReplayCache(cfg.ReplayCacheSize, cfg.ReplayPerSubject, cfg.Now),
 		nonces:      newNonceStore(cfg.Now),
+		tickets:     newBotTickets(cfg.Now),
 		byID:        map[string]*session{},
 		byIP:        map[netip.Addr]*session{},
 		byWG:        map[[32]byte]*session{},
@@ -491,6 +501,11 @@ func (h *Hub) enforcer() {
 // enforce re-evaluates a device after a policy or flag change and tears down
 // whatever is no longer allowed.
 func (h *Hub) enforce(k devKey) {
+	// A bot device's flags decide whether its client sessions may continue
+	// (botLive); a change under "tb-<bot>" therefore re-checks that bot.
+	if bot, ok := strings.CutPrefix(k.device, api.BotDevicePrefix); ok && bot != "" {
+		h.botEnforce(k.ns, bot)
+	}
 	eff := computeEffective(h.deps.Policy, h.deps.Flags, k.ns, k.device)
 	if eff.VoidReason != "" {
 		// Sticky revocation: whatever device-controller does or does not see, a

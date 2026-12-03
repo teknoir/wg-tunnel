@@ -28,6 +28,9 @@ type dctx struct {
 	// auth is the auth label of a client session (session.authLabel) once
 	// known; denials with it count in wghub_client_denials_total.
 	auth string
+	// bot and creator identify a bot request: the TeknoirBot ("<ns>/<bot>")
+	// and the creator email its ticket was minted for. Never a ticket.
+	bot, creator string
 }
 
 const (
@@ -51,6 +54,9 @@ func (h *Hub) logDecision(d *dctx, decision, reason, detail string) {
 	if decision == "deny" && d.auth != "" {
 		h.met.clientDenials.WithLabelValues(d.auth, d.op, reason).Inc()
 	}
+	if decision == "deny" && d.auth == authBot {
+		h.met.botSessions.WithLabelValues("denied").Inc()
+	}
 	lvl := slog.LevelInfo
 	if decision == "deny" {
 		lvl = slog.LevelWarn
@@ -71,6 +77,12 @@ func (h *Hub) logDecision(d *dctx, decision, reason, detail string) {
 	}
 	if d.auth != "" {
 		attrs = append(attrs, slog.String("auth", d.auth))
+	}
+	if d.bot != "" {
+		attrs = append(attrs, slog.String("bot", d.bot))
+	}
+	if d.creator != "" {
+		attrs = append(attrs, slog.String("creator", d.creator))
 	}
 	if d.tokenAudience != "" {
 		attrs = append(attrs, slog.String("token_audience", d.tokenAudience))

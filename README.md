@@ -145,6 +145,7 @@ delegated sessions, the budget is per (service account, email).
 | `TURN_BROWSER_URLS` | comma-separated TURN URLs of the browser realm | `turn:turn.<DOMAIN>:3479?transport=udp` |
 | `TURN_BROWSER_TTL` | lifetime of a browser TURN credential (user `browser/<ns>/<random>`) | `1h` |
 | `ORG_GATE_MODE` | org gate: `enforce`, `audit` (log and count `would_deny`, allow) or `off`; any other value stops the hub | `enforce` |
+| `BOT_CLIENTS` | kill switch for TeknoirBot client sessions: `POST /v1/status/bot-tickets` mints single-use `tbh_` tickets and the outside API and in-tunnel renewals redeem them (see "TeknoirBot client sessions"); `on`/`true`/`1` or `off`/`false`/`0`, any other value stops the hub | off |
 | `LEADER_ELECTION` | name of the Lease in `HUB_NAMESPACE` to elect a serving replica on (the chart sets `wg-hub`); empty: no election, the hub always serves | off |
 | `POD_NAME` | identity in the election and the pod whose label is set (downward API); required with `LEADER_ELECTION` | |
 | `LEASE_DURATION` / `RENEW_DEADLINE` / `RETRY_PERIOD` | election timings (lease > renew deadline > 1.2 * retry period, or the hub stops) | `60s` / `45s` / `2s` |
@@ -182,6 +183,38 @@ creator never waits on the admin review. Metric:
 `wghub_bot_cover_total{decision}` (`creator`, `admin`, `deny`, `unknown`). A
 change of the bot fields takes effect at the next renewal, connection or gateway
 re-check (within about 60 s); it does not end open sessions at once.
+
+### TeknoirBot client sessions (`BOT_CLIENTS`)
+
+Off by default; with `BOT_CLIENTS` on, a TeknoirBot at access `creator` can
+reach devices the way its creator does. A bot has no Keycloak token, so the
+Backstage backend mints a **single-use ticket** for it through the status
+listener (leader only, Backstage SA only) and the bot redeems it as the bearer
+of `POST /v1/client/session` on the public `wg-device.<domain>:8084` and of
+every in-tunnel renewal:
+
+- `POST /v1/status/bot-tickets` with `{"namespace","bot","device","port"|"service","wgPublicKey"}`
+  and `X-Ztna-Requester` (the creator) returns `{"ticket":"tbh_…","expiresAt":…}`.
+  The bot must be known and at access `creator` with that creator, its own
+  device active, the target device active and not a `tb-` device, and the bot
+  may hold at most 32 live tickets (`rate_limited`). The ticket binds namespace,
+  device, service (ssh may come as `service:"ssh"` or `port:22`) and WireGuard
+  public key, lives 60 s in the leader's memory only and is consumed whatever
+  comes next (`ticket_invalid` for unknown, expired, used or foreign).
+- The session's subject is the creator, so `canOpen` applies the creator's live
+  rights (SAR, org gate, bot cover) unchanged. It has a limit key of its own
+  (`bot:<ns>/<bot>`, 5 per device and 20 in total, never the creator's budget)
+  and console kind `bot`; plane B is ignored.
+- Every renewal (60 s) presents a fresh ticket minted by Backstage for the same
+  device, service and key; its expiry carries the session forward. Access below
+  `creator`, a changed creator, or a disabled, compromised or gone bot device
+  ends the bot's sessions (the flags watcher's change callback, `botLive` at
+  create, renewal and connect).
+- `POST /v1/status/bots/<ns>/<bot>/end` ends the bot's sessions and drops its
+  tickets and returns `{"ended":…,"tickets":…}`; it is idempotent and answers
+  200 with zeros (also when `BOT_CLIENTS` is off), so Backstage can call it at
+  suspend, reset, delete and every access change. Metric:
+  `wghub_bot_sessions_total{decision}` (`created`, `renewed`, `denied`, `ended`).
 
 ### Leader election and handover
 
@@ -295,7 +328,8 @@ must send that token; until it does, every status call is refused.
   and the Backstage identity; never the password.
 
 Console rows carry `kind`: `keycloak`, `sa` (a user through a delegating SA),
-`gateway` or `media`. The metrics `wghub_client_sessions_active{auth}` and
+`gateway`, `media` or `bot` (a TeknoirBot's session as its creator, subject the
+creator's email). The metrics `wghub_client_sessions_active{auth}` and
 `wghub_client_denials_total{auth,op,reason}` use the same values.
 
 ### Media sessions (`software: media-dialer`)

@@ -62,6 +62,19 @@ func env(key, def string) string {
 	return def
 }
 
+// envBool reads an on/off switch: on, true or 1 (any case) and off, false, 0
+// or unset; anything else is an error, so a typo can never turn a kill switch
+// on.
+func envBool(key string) (bool, error) {
+	switch strings.ToLower(env(key, "")) {
+	case "on", "true", "1":
+		return true, nil
+	case "off", "false", "0", "":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s must be on, true, 1, off, false or 0", key)
+}
+
 // envDuration reads a duration; an invalid or negative value is an error (a
 // hub that silently ignored a typo in a timing would elect on the wrong clock).
 func envDuration(key, def string) (time.Duration, error) {
@@ -126,6 +139,10 @@ func run() error {
 	audienceMode := env("KEYCLOAK_AUDIENCE_MODE", api.AudienceModeEnforce)
 
 	orgMode, err := hub.ParseOrgGateMode(env("ORG_GATE_MODE", ""))
+	if err != nil {
+		return err
+	}
+	botClients, err := envBool("BOT_CLIENTS")
 	if err != nil {
 		return err
 	}
@@ -250,6 +267,7 @@ func run() error {
 		WGListenPort:   api.HubWGPort,
 		ClientIPHeader: env("CLIENT_IP_HEADER", ""),
 		BackstageSA:    backstageSA,
+		BotClients:     botClients,
 		Logger:         log,
 	}, hub.Deps{
 		Policy:   policy,

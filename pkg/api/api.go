@@ -277,6 +277,13 @@ const (
 	ReasonHubHandover = "hub_handover"
 )
 
+// Bot client session denials (BOT_CLIENTS).
+const (
+	ReasonBotClientsOff = "bot_clients_off" // 404: BOT_CLIENTS is off
+	ReasonTicketInvalid = "ticket_invalid"  // 401: unknown, expired, used, or bound to something else
+	ReasonBotAccess     = "bot_access"      // 403: the bot may not (unknown, not creator, creator mismatch, bot device inactive, tb- target)
+)
+
 // Hub replicas. Exactly one replica serves (leader election on the Lease
 // LeaderLease in HubNamespace); each replica labels its own pod so that the
 // Service wg-hub selects only the leader, and lowers the deletion cost of a
@@ -1019,13 +1026,52 @@ const StatusTokenAudience = "teknoir-ztna-status"
 // action on HubStatusPort, for the hub's audit log.
 const StatusRequesterHeader = "X-Ztna-Requester"
 
+// Bot client sessions: Backstage mints a single-use ticket for a TeknoirBot at
+// access "creator" on the status listener (leader only) and the bot redeems it
+// on the outside API as the bearer of ClientSessionPath and of every in-tunnel
+// renewal. The session's subject is the bot's creator, so the hub authorizes it
+// with the creator's live rights under a separate limit key.
+const (
+	BotTicketPath       = "/v1/status/bot-tickets" // POST BotTicketRequest -> 200 BotTicketResponse
+	BotEndPath          = "/v1/status/bots/"       // POST BotEndPath + "<ns>/<bot>/end" -> 200 BotEndResponse
+	BotTicketPrefix     = "tbh_"
+	BotTicketTTL        = 60 * time.Second
+	MaxBotTicketsPerBot = 32 // a mint is refused while the bot holds >= 32 live tickets
+)
+
+// BotTicketRequest is what the Backstage backend sends to BotTicketPath.
+// Service and Port name the same service as a client session request: ssh may
+// come as either and is normalised, the other forms are refused.
+type BotTicketRequest struct {
+	Namespace   string `json:"namespace"`
+	Bot         string `json:"bot"`            // the bot's name, WITHOUT "tb-"
+	Device      string `json:"device"`         // target device
+	Port        int    `json:"port,omitempty"` // Service, or Port; ssh may come as either (normalised)
+	Service     string `json:"service,omitempty"`
+	WGPublicKey string `json:"wgPublicKey"` // base64 wg format, 32 bytes
+}
+
+// BotTicketResponse is the 200 of BotTicketPath.
+type BotTicketResponse struct {
+	Ticket    string    `json:"ticket"`    // "tbh_" + 43 base64url
+	ExpiresAt time.Time `json:"expiresAt"` // RFC 3339 (Go time.Time JSON, fractional seconds possible)
+}
+
+// BotEndResponse is the 200 of BotEndPath: what the end of a bot's sessions
+// actually did (both counts may be zero).
+type BotEndResponse struct {
+	Ended   int `json:"ended"`   // authBot sessions ended
+	Tickets int `json:"tickets"` // live tickets dropped
+}
+
 // ClientSessionInfo is one client session as shown in the console. Subject is
 // redacted by the Backstage backend for non-admin viewers.
 type ClientSessionInfo struct {
 	ID string `json:"id"`
 	// Kind is how the session authenticated: keycloak (a user), sa (a user
-	// through a delegating service account), gateway (the web gateway) or
-	// media (a media dialer, Subject "media:<service account>").
+	// through a delegating service account), gateway (the web gateway),
+	// media (a media dialer, Subject "media:<service account>") or bot (a
+	// TeknoirBot acting as its creator, Subject the creator's email).
 	Kind     string    `json:"kind,omitempty"`
 	Subject  string    `json:"subject"`
 	Service  string    `json:"service"`

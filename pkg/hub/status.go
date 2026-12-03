@@ -140,12 +140,16 @@ func parseLastHandshake(dump, hexKey string) (t time.Time, ok bool) {
 //	GET  api.StatusDevicePath + "<ns>/<device>" + api.StatusK3sServicesSuffix -> api.K3sServiceList
 //	POST api.AdminEndSessionPath + "<session id>/end" -> 204
 //	POST api.BrowserTURNPath, api.BrowserTURNRequest  -> api.TURNCredentials (browser realm)
+//	POST api.BotTicketPath, api.BotTicketRequest      -> api.BotTicketResponse (single-use bot ticket)
+//	POST api.BotEndPath + "<ns>/<bot>/end"            -> api.BotEndResponse (idempotent)
 func (h *Hub) StatusHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+api.StatusDevicePath+"{ns}/{device}", h.statusAuth("status", h.handleDeviceStatus))
 	mux.HandleFunc("GET "+api.StatusDevicePath+"{ns}/{device}"+api.StatusK3sServicesSuffix, h.statusAuth("k3s_services", h.handleK3sServices))
 	mux.HandleFunc("POST "+api.AdminEndSessionPath+"{id}/end", h.statusAuth("admin_end", h.handleAdminEnd))
 	mux.HandleFunc("POST "+api.BrowserTURNPath, h.statusAuth("turn_browser", h.handleBrowserTURN))
+	mux.HandleFunc("POST "+api.BotTicketPath, h.statusAuth("bot_ticket", h.handleBotTicket))
+	mux.HandleFunc("POST "+api.BotEndPath+"{ns}/{bot}/end", h.statusAuth("bot_end", h.handleBotEnd))
 	mux.HandleFunc(api.HealthzPath, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))

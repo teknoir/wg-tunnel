@@ -722,6 +722,20 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	if tok == "" {
 		return 0, nil, deny(api.ReasonUnauthenticated, "bearer token required")
 	}
+	// A bot ticket is a bearer of its own kind, redeemed by the outside API
+	// only (the internal listener serves delegation and direct sessions).
+	isBot := strings.HasPrefix(tok, api.BotTicketPrefix)
+	if isBot {
+		d.auth = authBot
+		// Before anything else is parsed: the bot path exists on the outside
+		// listener only, and only with the kill switch on.
+		if d.internal {
+			return 0, nil, deny(api.ReasonForbidden, "bot sessions are not available on this endpoint")
+		}
+		if !h.cfg.BotClients {
+			return 0, nil, deny(api.ReasonBotClientsOff, "bot client sessions are off")
+		}
+	}
 	var req api.ClientSessionRequest
 	if den := decodeJSON(body, &req); den != nil {
 		return 0, nil, den
@@ -744,25 +758,52 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		offerKey   wgkey.PublicKey
 		offerCands []string
 	)
-	if req.P2P != nil {
+	if req.P2P != nil && !isBot {
 		var den *denial
 		if offerKey, offerCands, den = validateOffer(req.P2P); den != nil {
 			return 0, nil, den
 		}
+	}
+	if isBot {
+		// A bot session has no plane B in 3b: the offer is ignored, never
+		// refused (the client may send one for every session).
+		req.P2P = nil
 	}
 	ns, device := req.Namespace, req.Device
 	d.ns, d.device = ns, device
 
 	// Authenticate. TokenReview is attempted only for delegating callers.
 	var (
-		email, saName string
-		authKind      = authKeycloak
-		tokenExp      time.Time
-		tokenID       string
-		tokenIAT      time.Time
-		perConn       bool
+		email, saName             string
+		authKind                  = authKeycloak
+		tokenExp                  time.Time
+		tokenID                   string
+		tokenIAT                  time.Time
+		perConn                   bool
+		botNS, botName, botSvcKey string
 	)
 	switch {
+	case isBot:
+		// A TeknoirBot acting as its creator: redeem the single-use ticket the
+		// Backstage backend minted for exactly this request, then authorize
+		// the creator below. The ticket is consumed whatever follows.
+		ticket, ok := h.tickets.redeem(tok)
+		if !ok {
+			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
+		}
+		if ticket.ns != ns || ticket.device != device {
+			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
+		}
+		svcKey, ok := botServiceKey(req.Service, req.Port)
+		if !ok || svcKey != ticket.serviceKey || ticket.wgPublicKey != wgPub.Base64() {
+			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
+		}
+		if den := validPosture(req.Posture, "tnctl"); den != nil {
+			return 0, nil, den
+		}
+		email, authKind, tokenExp = ticket.creator, authBot, ticket.expiresAt
+		botNS, botName, botSvcKey = ticket.ns, ticket.bot, ticket.serviceKey
+		d.bot, d.creator = ticket.ns+"/"+ticket.bot, ticket.creator
 	case req.Posture.Software == api.PostureSoftwareMedia:
 		// A media dialer: its own service account and token audience, no
 		// user. It is bound to one device and may only reach the services the
@@ -830,7 +871,8 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	if authKind == authSA {
 		d.subject = email + " via sa:" + saName
 	}
-	probe := &session{authKind: authKind, saName: saName, subject: email, perConn: perConn}
+	probe := &session{authKind: authKind, saName: saName, subject: email, perConn: perConn,
+		botNS: botNS, botName: botName}
 	if perConn || authKind == authMedia {
 		d.subject = probe.subjectLabel()
 	}
@@ -894,6 +936,7 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		id: id, kind: api.KindClient, authKind: authKind, ns: ns, device: device, subject: email, saName: saName,
 		wgKey: wgPub, wgKeyB64: wgPub.Base64(), createdAt: now, targetPort: targetPort, direct: req.Direct,
 		service: service, svcSpec: spec, agentSvc: agentSvc, perConn: perConn, posture: req.Posture,
+		botNS: botNS, botName: botName, botSvcKey: botSvcKey,
 		remote: d.remote, tokenExpiry: tokenExp, lastTokenID: tokenID, lastTokenIAT: tokenIAT,
 		expiresAt: capExpiry(now.Add(h.cfg.SessionTTL), tokenExp, h.cfg.SessionTTL),
 	}
@@ -913,6 +956,12 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	if !again.Active {
 		h.endSession(s, again.Reason)
 		return 0, nil, deny(again.Reason, again.Detail)
+	}
+	// The bot's own access may have dropped in the window too (botEnforce did
+	// not see this session yet).
+	if authKind == authBot && !h.botLive(s) {
+		h.endSession(s, api.ReasonBotAccess)
+		return 0, nil, deny(api.ReasonBotAccess, "this TeknoirBot is not at Act as me")
 	}
 	// The org gate too: a placement or document change in the window is not
 	// seen by orgEnforce (the session was not registered yet).
@@ -939,6 +988,9 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	var grant *api.P2PGrant
 	if req.P2P != nil {
 		grant = h.offerP2P(ctx, s, liveDev, again.Policy, offerKey, offerCands)
+	}
+	if authKind == authBot {
+		h.met.botSessions.WithLabelValues("created").Inc()
 	}
 	return http.StatusCreated, &api.SessionResponse{
 		SessionID: id, Kind: api.KindClient, Address: s.ip.String(),
