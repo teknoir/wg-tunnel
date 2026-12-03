@@ -432,6 +432,40 @@ func TestBotSessionCreate(t *testing.T) {
 	}
 }
 
+// TestBotSessionEndsByMintPlusTTL pins design D6: a bot session ends by its ticket's mint time + SessionTTL, so a
+// ticket redeemed late (just before it expires, after the turn that minted it ended) does not stretch the tunnel to
+// the ticket's expiry + SessionTTL.
+func TestBotSessionEndsByMintPlusTTL(t *testing.T) {
+	b := newBotRig(t, true)
+	key := newWGKey(t)
+	minted := b.clock.Now()
+	tok, _ := b.ticket(testBot, testDevice, key)
+	b.clock.Advance(api.BotTicketTTL - time.Second)
+	st, body := b.post(api.ClientSessionPath, tok, botReq(key, testDevice))
+	if st != http.StatusCreated {
+		t.Fatalf("%d %s", st, body)
+	}
+	var resp api.SessionResponse
+	_ = json.Unmarshal(body, &resp)
+	if want := minted.Add(b.h.cfg.SessionTTL); !resp.ExpiresAt.Equal(want) {
+		t.Fatalf("expires %v, want the mint + SessionTTL %v", resp.ExpiresAt, want)
+	}
+	// A renewal with a ticket minted now moves the end to now + SessionTTL, never past it.
+	b.clock.Advance(30 * time.Second)
+	renewMint := b.clock.Now()
+	tok2, _ := b.ticket(testBot, testDevice, key)
+	b.clock.Advance(20 * time.Second)
+	st, body = b.tunnelPost(api.RenewPath, resp.Address, tok2, nil)
+	if st != http.StatusOK {
+		t.Fatalf("renew %d %s", st, body)
+	}
+	var renewed api.RenewResponse
+	_ = json.Unmarshal(body, &renewed)
+	if want := renewMint.Add(b.h.cfg.SessionTTL); !renewed.ExpiresAt.Equal(want) {
+		t.Fatalf("renewed expires %v, want the renewal ticket's mint + SessionTTL %v", renewed.ExpiresAt, want)
+	}
+}
+
 func TestBotSessionLimits(t *testing.T) {
 	b := newBotRig(t, true)
 	for range b.h.cfg.MaxPerSubjectDevice {

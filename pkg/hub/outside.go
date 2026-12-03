@@ -803,7 +803,9 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		if den := validPosture(req.Posture, "tnctl"); den != nil {
 			return 0, nil, den
 		}
-		email, authKind, tokenExp = ticket.creator, authBot, ticket.expiresAt
+		// The session ends by the ticket's mint time + SessionTTL, not its expiry + SessionTTL: a tunnel outlives the
+		// turn whose grant minted the ticket by one SessionTTL at most (design D6).
+		email, authKind, tokenExp = ticket.creator, authBot, ticket.mintedAt
 		botNS, botName, botSvcKey = ticket.ns, ticket.bot, ticket.serviceKey
 		d.bot, d.creator = ticket.ns+"/"+ticket.bot, ticket.creator
 	case req.Posture.Software == api.PostureSoftwareMedia:

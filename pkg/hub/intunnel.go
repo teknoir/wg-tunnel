@@ -233,7 +233,7 @@ func (h *Hub) handleRenew(ctx context.Context, r *http.Request, body []byte, s *
 			ticket.serviceKey != s.botSvcKey || ticket.wgPublicKey != s.wgKeyB64 || ticket.creator != s.subject {
 			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
 		}
-		tokenExp = ticket.expiresAt
+		tokenExp = ticket.mintedAt // as at create: last mint + SessionTTL (design D6)
 	default:
 		return 0, nil, deny(api.ReasonInternal, "unknown session kind")
 	}

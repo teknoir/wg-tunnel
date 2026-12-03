@@ -52,7 +52,8 @@ type botTicket struct {
 	ns, bot, creator string
 	device           string
 	serviceKey       string
-	wgPublicKey      string // canonical base64 (wgkey.PublicKey.Base64)
+	wgPublicKey      string    // canonical base64 (wgkey.PublicKey.Base64)
+	mintedAt         time.Time // a session it creates or renews ends by mintedAt+SessionTTL (D6)
 	expiresAt        time.Time
 }
 
@@ -117,7 +118,8 @@ func (t *botTickets) mint(tk botTicket, gen uint64) (string, time.Time, error) {
 	if t.live[id] >= api.MaxBotTicketsPerBot {
 		return "", time.Time{}, errBotTicketsFull
 	}
-	tk.expiresAt = t.now().Add(api.BotTicketTTL)
+	tk.mintedAt = t.now()
+	tk.expiresAt = tk.mintedAt.Add(api.BotTicketTTL)
 	t.m[sha256.Sum256([]byte(token))] = tk
 	t.live[id]++
 	return token, tk.expiresAt, nil
