@@ -53,8 +53,11 @@ type session struct {
 	saName string
 	// botNS and botName identify the TeknoirBot an authBot session acts for
 	// (botName without the "tb-" prefix); botSvcKey is the normalised service
-	// its ticket was minted for (see botServiceKey).
+	// its ticket was minted for (see botServiceKey); botGen is the bot's end
+	// generation when the ticket was redeemed, so a later end route (which
+	// bumps the generation) is visible at renew and connect.
 	botNS, botName, botSvcKey string
+	botGen                    uint64
 	wgKey                     wgkey.PublicKey
 	wgKeyB64                  string
 	ip                        netip.Addr

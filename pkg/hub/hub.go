@@ -210,6 +210,12 @@ type Hub struct {
 	// testHookAfterAdmit, when set (tests), runs in handleClientSession right
 	// after the session was registered.
 	testHookAfterAdmit func()
+	// testHookCanOpen, when set (tests), runs at the start of canOpen, between
+	// a ticket's redeem and the create's admit.
+	testHookCanOpen func()
+	// testHookBeforeMint, when set (tests), runs in handleBotTicket between its
+	// checks and the ticket store.
+	testHookBeforeMint func()
 	// testHookAfterCommit, when set (tests), runs in the splice right after a
 	// connection was committed to its sessions.
 	testHookAfterCommit func()

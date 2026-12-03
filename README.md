@@ -213,8 +213,14 @@ every in-tunnel renewal:
 - `POST /v1/status/bots/<ns>/<bot>/end` ends the bot's sessions and drops its
   tickets and returns `{"ended":…,"tickets":…}`; it is idempotent and answers
   200 with zeros (also when `BOT_CLIENTS` is off), so Backstage can call it at
-  suspend, reset, delete and every access change. Metric:
-  `wghub_bot_sessions_total{decision}` (`created`, `renewed`, `denied`, `ended`).
+  suspend, reset, delete and every access change. Metric
+  `wghub_bot_sessions_total{decision}`: `created` sessions admitted; `renewed`
+  renewals accepted; `denied` refused bot-ticket requests (create, renew,
+  connect, including invalid tickets); `ended` bot sessions that ended for any
+  reason (end route, enforcement, a denied renewal or connect, close, expiry).
+- Renewals on a hub that is not leading (a planned handover) answer `503`
+  `reason: internal` without spending the ticket and without ending the
+  session: Backstage mints on the new leader, so the client retries there.
 
 ### Leader election and handover
 

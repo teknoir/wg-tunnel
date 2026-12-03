@@ -38,6 +38,11 @@ const maxBotTicketBody = 4 << 10
 // api.MaxBotTicketsPerBot live tickets.
 var errBotTicketsFull = errors.New("too many live bot tickets")
 
+// errBotEnded is returned by the ticket store when the bot's end generation
+// moved between the caller's checks and the store: the end route ran, so the
+// ticket must not be minted.
+var errBotEnded = errors.New("the bot's sessions were ended")
+
 // botID names a bot in the ticket store.
 type botID struct{ ns, bot string }
 
@@ -54,15 +59,30 @@ type botTicket struct {
 // botTickets is the leader's in-memory ticket store: single use, 60 s TTL,
 // pruned on every mint and redeem. Nothing is persisted; a handover loses the
 // tickets, which is safe (a renewal just needs a fresh one).
+//
+// gen is the per-bot end generation: drop() (the end route) bumps it, a mint
+// records the generation it saw and refuses to store if it moved, a redeem
+// returns it, and the create/renew/connect paths compare it with the session's.
+// Entries survive drop() even when the bot has no live tickets; bots are few
+// and bounded, so the map is kept rather than pruned.
 type botTickets struct {
 	mu   sync.Mutex
 	now  func() time.Time
 	m    map[[32]byte]botTicket
 	live map[botID]int
+	gen  map[botID]uint64
 }
 
 func newBotTickets(now func() time.Time) *botTickets {
-	return &botTickets{now: now, m: map[[32]byte]botTicket{}, live: map[botID]int{}}
+	return &botTickets{now: now, m: map[[32]byte]botTicket{}, live: map[botID]int{}, gen: map[botID]uint64{}}
+}
+
+// generation returns the bot's current end generation (0 if it was never
+// ended).
+func (t *botTickets) generation(ns, bot string) uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.gen[botID{ns, bot}]
 }
 
 // pruneLocked drops the expired tickets and recounts the live ones per bot.
@@ -78,8 +98,10 @@ func (t *botTickets) pruneLocked() {
 	}
 }
 
-// mint stores tk with a fresh token and its expiry and returns both.
-func (t *botTickets) mint(tk botTicket) (string, time.Time, error) {
+// mint stores tk with a fresh token and its expiry and returns both. gen is
+// the bot's end generation the caller read before its checks: if drop() ran
+// since, the ticket must not be stored and errBotEnded is returned.
+func (t *botTickets) mint(tk botTicket, gen uint64) (string, time.Time, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", time.Time{}, err
@@ -89,6 +111,9 @@ func (t *botTickets) mint(tk botTicket) (string, time.Time, error) {
 	defer t.mu.Unlock()
 	t.pruneLocked()
 	id := botID{tk.ns, tk.bot}
+	if t.gen[id] != gen {
+		return "", time.Time{}, errBotEnded
+	}
 	if t.live[id] >= api.MaxBotTicketsPerBot {
 		return "", time.Time{}, errBotTicketsFull
 	}
@@ -98,38 +123,44 @@ func (t *botTickets) mint(tk botTicket) (string, time.Time, error) {
 	return token, tk.expiresAt, nil
 }
 
-// redeem consumes the ticket of token, whatever the caller does next. An
-// unknown, expired or already used token gives false.
-func (t *botTickets) redeem(token string) (botTicket, bool) {
+// redeem consumes the ticket of token, whatever the caller does next, and
+// returns the bot's end generation at that moment. An unknown, expired or
+// already used token gives false.
+func (t *botTickets) redeem(token string) (botTicket, uint64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pruneLocked()
 	k := sha256.Sum256([]byte(token))
 	tk, ok := t.m[k]
 	if !ok {
-		return botTicket{}, false
+		return botTicket{}, 0, false
 	}
 	delete(t.m, k)
 	id := botID{tk.ns, tk.bot}
 	if t.live[id]--; t.live[id] <= 0 {
 		delete(t.live, id)
 	}
-	return tk, true
+	return tk, t.gen[id], true
 }
 
-// drop removes every live ticket of a bot and returns how many.
+// drop removes every live ticket of a bot, bumps its end generation and
+// returns how many tickets it removed. The bump happens before the caller
+// snapshots the bot's sessions: a create that already redeemed sees the new
+// generation after it registers, and one whose mint comes later is refused.
 func (t *botTickets) drop(ns, bot string) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pruneLocked()
 	n := 0
+	id := botID{ns, bot}
 	for k, tk := range t.m {
 		if tk.ns == ns && tk.bot == bot {
 			delete(t.m, k)
 			n++
 		}
 	}
-	delete(t.live, botID{ns, bot})
+	delete(t.live, id)
+	t.gen[id]++
 	return n
 }
 
@@ -192,13 +223,13 @@ func (h *Hub) botSessions(ns, bot string) []*session {
 }
 
 // endBotSessions ends every authBot session of a bot and returns how many it
-// ended. Every end counts as a bot session ended.
+// ended. The wghub_bot_sessions_total{decision="ended"} count is taken once, in
+// the shared session end path (endSessionNotice).
 func (h *Hub) endBotSessions(sessions []*session, reason string) int {
 	ended := 0
 	for _, s := range sessions {
 		if h.endSession(s, reason) {
 			ended++
-			h.met.botSessions.WithLabelValues("ended").Inc()
 		}
 	}
 	return ended
@@ -219,7 +250,6 @@ func (h *Hub) botEnforce(ns, bot string) {
 		if !h.endSession(s, api.ReasonBotAccess) {
 			continue
 		}
-		h.met.botSessions.WithLabelValues("ended").Inc()
 		h.met.revocations.WithLabelValues(api.ReasonBotAccess).Inc()
 		h.logRevoke(s.key(), api.ReasonBotAccess, "the bot is not at Act as me", s.id, slog.String("bot", s.botLabel()))
 	}
@@ -259,6 +289,13 @@ func (h *Hub) handleBotTicket(w http.ResponseWriter, r *http.Request, d *dctx, u
 	}
 	d.ns, d.bot, d.creator = req.Namespace, req.Namespace+"/"+req.Bot, requester
 
+	if h.tickets == nil {
+		return deny(api.ReasonInternal, "bot tickets are not enabled")
+	}
+	// The end generation goes in before the checks below: an end route that
+	// runs during them bumps it, and mint refuses to store the ticket then.
+	gen := h.tickets.generation(req.Namespace, req.Bot)
+
 	botDevice := api.BotDevicePrefix + req.Bot
 	entry, found := h.deps.Flags.Flags(req.Namespace, botDevice)
 	if !found || !entry.BotKnown || entry.Bot != req.Bot || entry.BotAccess != api.BotAccessCreator ||
@@ -274,14 +311,16 @@ func (h *Hub) handleBotTicket(w http.ResponseWriter, r *http.Request, d *dctx, u
 	if eff := computeEffective(h.deps.Policy, h.deps.Flags, req.Namespace, req.Device); !eff.Active {
 		return deny(eff.Reason, eff.Detail)
 	}
-	if h.tickets == nil {
-		return deny(api.ReasonInternal, "bot tickets are not enabled")
+	if h.testHookBeforeMint != nil {
+		h.testHookBeforeMint()
 	}
 	ticket, expiresAt, err := h.tickets.mint(botTicket{
 		ns: req.Namespace, bot: req.Bot, creator: requester, device: req.Device,
 		serviceKey: svcKey, wgPublicKey: wgPub.Base64(),
-	})
+	}, gen)
 	switch {
+	case errors.Is(err, errBotEnded):
+		return deny(api.ReasonBotAccess, "the TeknoirBot's sessions were ended")
 	case errors.Is(err, errBotTicketsFull):
 		return deny(api.ReasonRateLimited, "too many bot tickets for this bot")
 	case err != nil:
@@ -313,6 +352,11 @@ func (h *Hub) handleBotEnd(w http.ResponseWriter, r *http.Request, d *dctx, user
 	if !ValidEmail(requester) {
 		requester = "unknown"
 	}
+	// The end generation is bumped before the sessions are snapshotted below
+	// (drop does it), and a create reads the generation only after admit
+	// registered its session. So a create that already redeemed its ticket is
+	// either in this snapshot or sees the bump after admit and is refused: no
+	// session can slip between the two sets.
 	tickets := 0
 	if h.tickets != nil {
 		tickets = h.tickets.drop(ns, bot)

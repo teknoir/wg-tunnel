@@ -129,6 +129,15 @@ func (h *Hub) handleSplice(ctx context.Context, c net.Conn) {
 			return
 		}
 	} else {
+		// A session of a bot that the end route ended (its generation moved)
+		// must not connect; the end route already ended the sessions it saw.
+		if s.authKind == authBot && (h.tickets == nil || h.tickets.generation(s.botNS, s.botName) != s.botGen) {
+			if h.endSessionGrace(s, h.selfEndGrace()) {
+				h.met.revocations.WithLabelValues(api.ReasonBotAccess).Inc()
+			}
+			closeDenied(api.ReasonBotAccess, "the TeknoirBot's sessions were ended")
+			return
+		}
 		// A bot's own access is re-checked with its creator's (botLive reads
 		// the flags and policy stores only, no Kubernetes call).
 		if s.authKind == authBot && !h.botLive(s) {

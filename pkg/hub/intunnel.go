@@ -213,7 +213,19 @@ func (h *Hub) handleRenew(ctx context.Context, r *http.Request, body []byte, s *
 		if !h.cfg.BotClients {
 			return 0, nil, deny(api.ReasonBotClientsOff, "bot client sessions are off")
 		}
-		ticket, ok := h.tickets.redeem(tok)
+		// A planned handover keeps this hub serving in-tunnel renewals after
+		// SetLeading(false), but Backstage mints on the new leader, so the
+		// ticket would be unknown here. Do not spend it and do not tear the
+		// session down: the client retries and reaches the new leader.
+		if !h.Leading() {
+			return 0, nil, denyUnavailable("hub standby")
+		}
+		// The end route (handleBotEnd) ended this bot's sessions and bumped its
+		// end generation; a session of an older generation must not renew.
+		if h.tickets == nil || h.tickets.generation(s.botNS, s.botName) != s.botGen {
+			return 0, nil, deny(api.ReasonBotAccess, "the TeknoirBot's sessions were ended")
+		}
+		ticket, _, ok := h.tickets.redeem(tok)
 		if !ok {
 			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
 		}

@@ -48,6 +48,15 @@ func newBotRig(t *testing.T, on bool) *botRig {
 	r.h.deps.Status, r.h.cfg.BackstageSA = auth, backstageSA
 	srv := httptest.NewServer(r.h.StatusHandler())
 	t.Cleanup(srv.Close)
+	// No bot ticket, minted in a test or not, may ever reach the logs.
+	t.Cleanup(func() {
+		logs := r.logs.String()
+		if i := strings.Index(logs, api.BotTicketPrefix); i >= 0 {
+			lo := max(0, i-120)
+			hi := min(len(logs), i+160)
+			t.Errorf("a bot ticket reached the logs: %q", logs[lo:hi])
+		}
+	})
 	return &botRig{rig: r, srv: srv, auth: auth}
 }
 
@@ -460,7 +469,7 @@ func TestBotSessionRenewal(t *testing.T) {
 		b.clock.Advance(60 * time.Second)
 		s := b.session(resp)
 		tok, _, err := b.h.tickets.mint(botTicket{ns: testNS, bot: testBot, creator: "bob@example.com",
-			device: testDevice, serviceKey: s.botSvcKey, wgPublicKey: key.Base64()})
+			device: testDevice, serviceKey: s.botSvcKey, wgPublicKey: key.Base64()}, s.botGen)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -473,6 +482,9 @@ func TestBotSessionRenewal(t *testing.T) {
 		last := resp.ExpiresAt
 		for i := range 12 {
 			b.clock.Advance(60 * time.Second)
+			// The reaper runs in real time; run it here so an expiry the
+			// renewal failed to push forward would be seen.
+			b.h.reap()
 			if b.h.sessionByAddr(mustAddr(t, resp.Address)) == nil {
 				t.Fatalf("the session died after %d renewals", i)
 			}

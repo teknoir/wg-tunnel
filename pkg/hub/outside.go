@@ -781,16 +781,18 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		tokenIAT                  time.Time
 		perConn                   bool
 		botNS, botName, botSvcKey string
+		botGen                    uint64
 	)
 	switch {
 	case isBot:
 		// A TeknoirBot acting as its creator: redeem the single-use ticket the
 		// Backstage backend minted for exactly this request, then authorize
 		// the creator below. The ticket is consumed whatever follows.
-		ticket, ok := h.tickets.redeem(tok)
+		ticket, gen, ok := h.tickets.redeem(tok)
 		if !ok {
 			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
 		}
+		botGen = gen
 		if ticket.ns != ns || ticket.device != device {
 			return 0, nil, deny(api.ReasonTicketInvalid, "the ticket is not valid for this session")
 		}
@@ -873,7 +875,7 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	}
 	probe := &session{authKind: authKind, saName: saName, subject: email, perConn: perConn,
 		botNS: botNS, botName: botName}
-	if perConn || authKind == authMedia {
+	if perConn || authKind == authMedia || authKind == authBot {
 		d.subject = probe.subjectLabel()
 	}
 	d.auth = probe.authLabel()
@@ -936,7 +938,7 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 		id: id, kind: api.KindClient, authKind: authKind, ns: ns, device: device, subject: email, saName: saName,
 		wgKey: wgPub, wgKeyB64: wgPub.Base64(), createdAt: now, targetPort: targetPort, direct: req.Direct,
 		service: service, svcSpec: spec, agentSvc: agentSvc, perConn: perConn, posture: req.Posture,
-		botNS: botNS, botName: botName, botSvcKey: botSvcKey,
+		botNS: botNS, botName: botName, botSvcKey: botSvcKey, botGen: botGen,
 		remote: d.remote, tokenExpiry: tokenExp, lastTokenID: tokenID, lastTokenIAT: tokenIAT,
 		expiresAt: capExpiry(now.Add(h.cfg.SessionTTL), tokenExp, h.cfg.SessionTTL),
 	}
@@ -946,6 +948,11 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	d.session = id
 	if den := h.admit(s); den != nil {
 		return 0, nil, den
+	}
+	if authKind == authBot {
+		// Counted at admit, so every bot session that ends (counted as "ended" in
+		// endSessionNotice) was counted as created, even one a recheck below refuses.
+		h.met.botSessions.WithLabelValues("created").Inc()
 	}
 	// Close the window between the checks above and the registration: a flag
 	// flip or a device session ending in between must not leave this session up.
@@ -962,6 +969,14 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	if authKind == authBot && !h.botLive(s) {
 		h.endSession(s, api.ReasonBotAccess)
 		return 0, nil, deny(api.ReasonBotAccess, "this TeknoirBot is not at Act as me")
+	}
+	// The end route (handleBotEnd) may have run in the window too: its drop
+	// bumped the bot's end generation before it snapshotted the bot's sessions,
+	// and this session was registered only now, so it is not in that snapshot.
+	// Seeing a newer generation here means this create raced an end.
+	if authKind == authBot && h.tickets.generation(botNS, botName) != botGen {
+		h.endSession(s, reasonBotEnd)
+		return 0, nil, deny(api.ReasonBotAccess, "the TeknoirBot's sessions were ended")
 	}
 	// The org gate too: a placement or document change in the window is not
 	// seen by orgEnforce (the session was not registered yet).
@@ -988,9 +1003,6 @@ func (h *Hub) handleClientSession(ctx context.Context, r *http.Request, body []b
 	var grant *api.P2PGrant
 	if req.P2P != nil {
 		grant = h.offerP2P(ctx, s, liveDev, again.Policy, offerKey, offerCands)
-	}
-	if authKind == authBot {
-		h.met.botSessions.WithLabelValues("created").Inc()
 	}
 	return http.StatusCreated, &api.SessionResponse{
 		SessionID: id, Kind: api.KindClient, Address: s.ip.String(),

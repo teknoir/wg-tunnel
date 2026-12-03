@@ -61,7 +61,7 @@ func newMetrics() *metrics {
 			Name: "wghub_bot_cover_total", Help: "TeknoirBot cover rule decisions by decision (creator, admin, deny, unknown).",
 		}, []string{"decision"}),
 		botSessions: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "wghub_bot_sessions_total", Help: "TeknoirBot client sessions by decision (created, renewed, denied, ended).",
+			Name: "wghub_bot_sessions_total", Help: "TeknoirBot client sessions: created: sessions admitted; renewed: renewals accepted; denied: refused bot-ticket requests (create, renew, connect, including invalid tickets); ended: bot sessions that ended for any reason.",
 		}, []string{"decision"}),
 		leader: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "wghub_leader", Help: "1 while this replica serves (it holds the lease, or leader election is off), 0 on a hot standby.",
