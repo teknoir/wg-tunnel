@@ -1,8 +1,12 @@
 package gateway
 
 import (
+	"fmt"
+	"net"
 	"net/http"
 	"net/mail"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -158,4 +162,182 @@ func unsafeMethod(m string) bool {
 // originOK implements the CSRF rule: the Origin must be exactly this host over https.
 func originOK(origin, host string) bool {
 	return host != "" && origin != "" && strings.EqualFold(origin, "https://"+host)
+}
+
+// ParseFrameAncestorsList parses a comma-separated list of exact https://host[:port]
+// origins (from --frame-ancestors / FRAME_ANCESTORS). An empty or whitespace-only
+// string yields nil (allowing 'self' only); an empty item between commas is rejected.
+func ParseFrameAncestorsList(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	origins := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return nil, fmt.Errorf("frame-ancestors: empty origin entry")
+		}
+		origins = append(origins, p)
+	}
+	return ValidateFrameAncestors(origins)
+}
+
+// ValidateFrameAncestors checks that every entry is an exact https://host[:port]
+// origin with no wildcards, userinfo, path, query, fragment or control characters,
+// returning normalized lowercase deduplicated origins.
+func ValidateFrameAncestors(origins []string) ([]string, error) {
+	if len(origins) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(origins))
+	out := make([]string, 0, len(origins))
+	for _, raw := range origins {
+		canon, err := validateHTTPSOrigin(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	return out, nil
+}
+
+func validateHTTPSOrigin(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("frame-ancestors: empty origin")
+	}
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b <= 0x20 || b >= 0x7f {
+			return "", fmt.Errorf("frame-ancestors: invalid character in %q", raw)
+		}
+	}
+	if strings.ContainsAny(raw, ";,'\"*\\") {
+		return "", fmt.Errorf("frame-ancestors: disallowed character in %q", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("frame-ancestors: invalid origin %q: %w", raw, err)
+	}
+	if u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawFragment != "" || u.Host == "" {
+		return "", fmt.Errorf("frame-ancestors: %q must be an exact https://host[:port] origin", raw)
+	}
+	if !strings.EqualFold(raw, "https://"+u.Host) {
+		return "", fmt.Errorf("frame-ancestors: %q must be an exact https://host[:port] origin", raw)
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("frame-ancestors: empty port in %q", raw)
+	}
+
+	host := u.Hostname()
+	port := u.Port()
+	if host == "" {
+		return "", fmt.Errorf("frame-ancestors: empty host in %q", raw)
+	}
+	if port != "" {
+		if port[0] == '0' {
+			return "", fmt.Errorf("frame-ancestors: invalid port in %q", raw)
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return "", fmt.Errorf("frame-ancestors: invalid port in %q", raw)
+			}
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("frame-ancestors: port out of range in %q", raw)
+		}
+	}
+
+	var hostPart string
+	if strings.HasPrefix(u.Host, "[") {
+		ip := net.ParseIP(host)
+		if ip == nil || !strings.Contains(host, ":") || strings.Contains(host, "%") {
+			return "", fmt.Errorf("frame-ancestors: invalid IPv6 host in %q", raw)
+		}
+		hostPart = "[" + strings.ToLower(host) + "]"
+	} else if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() == nil || ip.String() != host {
+			return "", fmt.Errorf("frame-ancestors: invalid IPv4 host in %q", raw)
+		}
+		hostPart = host
+	} else {
+		if !validOriginHostname(host) {
+			return "", fmt.Errorf("frame-ancestors: invalid hostname in %q", raw)
+		}
+		hostPart = strings.ToLower(host)
+	}
+
+	if port != "" {
+		return "https://" + hostPart + ":" + port, nil
+	}
+	return "https://" + hostPart, nil
+}
+
+func validOriginHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if host[0] == '.' || host[len(host)-1] == '.' {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+			if !ok {
+				return false
+			}
+		}
+	}
+	// Reject an all-numeric final label (RFC 1123 / WHATWG host rule; avoids ambiguous IPv4 forms).
+	last := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
+
+// buildFrameAncestorsPolicy builds the baseline CSP frame-ancestors directive from
+// already-validated https origins.
+func buildFrameAncestorsPolicy(origins []string) string {
+	if len(origins) == 0 {
+		return "frame-ancestors 'self'"
+	}
+	return "frame-ancestors 'self' " + strings.Join(origins, " ")
+}
+
+// frameAncestorsHeader chooses the additive CSP frame-ancestors policy for a
+// proxied response without ever loosening an upstream X-Frame-Options header:
+// modern browsers ignore X-Frame-Options when any CSP frame-ancestors is present,
+// so DENY narrows to 'none' and SAMEORIGIN or any unknown value narrows to 'self'.
+func frameAncestorsHeader(basePolicy string, xfoValues []string) string {
+	if len(xfoValues) == 0 {
+		return basePolicy
+	}
+	for _, line := range xfoValues {
+		for _, part := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "DENY") {
+				return "frame-ancestors 'none'"
+			}
+		}
+	}
+	return "frame-ancestors 'self'"
 }
