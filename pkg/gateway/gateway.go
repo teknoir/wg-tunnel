@@ -68,6 +68,10 @@ type Config struct {
 	// never forwarded to the device nor accepted from it, on top of the built-in
 	// platform rules (see platformCookie). Set from STRIP_COOKIES.
 	StripCookies []string
+	// FrameAncestors lists exact https://host[:port] origins allowed to frame
+	// proxied responses in addition to 'self'. Unset allows 'self' only; any
+	// invalid entry fails New. Set from --frame-ancestors / FRAME_ANCESTORS.
+	FrameAncestors []string
 	// SweepInterval is how often idle sessions are looked for (default 1 min).
 	SweepInterval time.Duration
 	// Logger receives one structured line per request (default: discard).
@@ -84,9 +88,10 @@ type Config struct {
 
 // Gateway is an http.Handler plus the janitor that closes idle sessions.
 type Gateway struct {
-	cfg  Config
-	log  *slog.Logger
-	pool *pool
+	cfg            Config
+	log            *slog.Logger
+	pool           *pool
+	frameAncestors string
 
 	stop    chan struct{}
 	stopped sync.Once
@@ -95,6 +100,11 @@ type Gateway struct {
 
 // New creates the gateway and starts its janitor; call Close to stop it.
 func New(cfg Config) (*Gateway, error) {
+	ancestors, err := ValidateFrameAncestors(cfg.FrameAncestors)
+	if err != nil {
+		return nil, err
+	}
+	cfg.FrameAncestors = ancestors
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 15 * time.Minute
 	}
@@ -123,7 +133,13 @@ func New(cfg Config) (*Gateway, error) {
 		}
 		cfg.NewSession = f
 	}
-	g := &Gateway{cfg: cfg, log: cfg.Logger, stop: make(chan struct{}), done: make(chan struct{})}
+	g := &Gateway{
+		cfg:            cfg,
+		log:            cfg.Logger,
+		frameAncestors: buildFrameAncestorsPolicy(cfg.FrameAncestors),
+		stop:           make(chan struct{}),
+		done:           make(chan struct{}),
+	}
 	g.pool = newPool(cfg.NewSession, cfg.CreateTimeout, cfg.Now)
 	go g.janitor()
 	return g, nil
@@ -253,6 +269,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			sanitizeSetCookies(resp.Header, g.cfg.StripCookies)
+			resp.Header.Add("Content-Security-Policy", frameAncestorsHeader(g.frameAncestors, resp.Header.Values("X-Frame-Options")))
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -451,12 +468,14 @@ func (g *Gateway) deny(w http.ResponseWriter, r *http.Request, status int, title
 	h.Set("X-Content-Type-Options", "nosniff")
 	if strings.Contains(r.Header.Get("Accept"), "text/html") {
 		h.Set("Content-Type", "text/html; charset=utf-8")
-		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		h.Add("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		h.Add("Content-Security-Policy", g.frameAncestors)
 		w.WriteHeader(status)
 		_, _ = fmt.Fprintf(w, errorPage, html.EscapeString(title), html.EscapeString(title), html.EscapeString(msg), status)
 		return
 	}
 	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Add("Content-Security-Policy", g.frameAncestors)
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, "%s: %s\n", title, msg)
 }

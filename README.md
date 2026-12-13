@@ -841,9 +841,15 @@ AuthorizationPolicy admits only the ingress gateway's principal, so
    `--max-conns-per-user` (16) connections to a service, upgraded ones
    included, until they close; the excess waits up to 5 s, then answers 503.
 6. Responses: a `Set-Cookie` with a platform login cookie name (as above) is
-   dropped and the `Domain`
-   attribute of the others removed (host-only cookies). WebSockets and
-   streaming responses pass through.
+   dropped and the `Domain` attribute of the others removed (host-only cookies).
+   Every proxied response and every gateway error page also gets an additive
+   `Content-Security-Policy: frame-ancestors 'self' <origins>` header (never
+   replacing an upstream CSP), where `<origins>` comes from `--frame-ancestors`
+   / `FRAME_ANCESTORS` (comma-separated exact `https://host[:port]` origins;
+   unset allows `'self'` only; any invalid entry fails startup). Upstream
+   `X-Frame-Options` is never loosened: `DENY` narrows the added directive to
+   `'none'`, and `SAMEORIGIN` or any other/unknown value narrows it to `'self'`.
+   WebSockets and streaming responses pass through.
 7. Hub refusals become pages: `forbidden` 403, `device_offline` 503, session
    limits 503 with `Retry-After`, an unknown service 404, anything else 502 (a
    small HTML page for browsers, text otherwise; reason codes are not shown).

@@ -41,8 +41,9 @@ func run(args []string) error {
 		listen    = fs.String("listen", ":8090", "address to serve on")
 		idle      = fs.Duration("idle-timeout", 15*time.Minute, "close a service's hub session after this long without requests")
 		maxUser   = fs.Int("max-conns-per-user", 16, "open connections one user may hold to one service (upgraded and streaming ones included)")
-		strip     = fs.String("strip-cookies", os.Getenv("STRIP_COOKIES"), "comma-separated extra cookie names never forwarded to the device (env STRIP_COOKIES); platform login cookies are always stripped")
-		level     = fs.String("log-level", "info", "debug, info, warn or error")
+		strip          = fs.String("strip-cookies", os.Getenv("STRIP_COOKIES"), "comma-separated extra cookie names never forwarded to the device (env STRIP_COOKIES); platform login cookies are always stripped")
+		frameAncestors = fs.String("frame-ancestors", os.Getenv("FRAME_ANCESTORS"), "comma-separated exact https://host[:port] origins allowed to frame proxied responses in addition to 'self' (env FRAME_ANCESTORS); unset allows 'self' only")
+		level          = fs.String("log-level", "info", "debug, info, warn or error")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -57,9 +58,15 @@ func run(args []string) error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
 	slog.SetDefault(log)
 
+	ancestors, err := gateway.ParseFrameAncestorsList(*frameAncestors)
+	if err != nil {
+		return err
+	}
+
 	g, err := gateway.New(gateway.Config{
 		HubURL: *hubURL, Namespace: *namespace, Device: *device, TokenFile: *tokenFile,
 		IdleTimeout: *idle, Logger: log, StripCookies: splitList(*strip), MaxConnsPerUser: *maxUser,
+		FrameAncestors: ancestors,
 	})
 	if err != nil {
 		return err
