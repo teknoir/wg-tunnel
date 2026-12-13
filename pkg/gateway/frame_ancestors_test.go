@@ -64,7 +64,7 @@ func TestParseAndValidateFrameAncestors(t *testing.T) {
 	})
 
 	t.Run("valid origins normalized and deduplicated", func(t *testing.T) {
-		got, err := ParseFrameAncestorsList("https://Teknoir.Cloud, https://next.teknoir.cloud:8443, https://teknoir.cloud, https://127.0.0.1:9443, https://[2001:DB8::1]:8443")
+		got, err := ParseFrameAncestorsList("https://Teknoir.Cloud, https://next.teknoir.cloud:8443, https://teknoir.cloud, https://127.0.0.1:9443")
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
@@ -72,7 +72,6 @@ func TestParseAndValidateFrameAncestors(t *testing.T) {
 			"https://teknoir.cloud",
 			"https://next.teknoir.cloud:8443",
 			"https://127.0.0.1:9443",
-			"https://[2001:db8::1]:8443",
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("got %v, want %v", got, want)
@@ -106,6 +105,9 @@ func TestParseAndValidateFrameAncestors(t *testing.T) {
 		"https://teknoir.cloud.",
 		"https://12345",
 		"https://127.1",
+		"https://1.2.3.0x4",
+		"https://1.2.3.0X4",
+		"https://[2001:db8::1]:8443",
 		"https://[::1%25eth0]",
 		"https://teknoir.cloud, ",
 		",https://teknoir.cloud",

@@ -257,11 +257,8 @@ func validateHTTPSOrigin(raw string) (string, error) {
 
 	var hostPart string
 	if strings.HasPrefix(u.Host, "[") {
-		ip := net.ParseIP(host)
-		if ip == nil || !strings.Contains(host, ":") || strings.Contains(host, "%") {
-			return "", fmt.Errorf("frame-ancestors: invalid IPv6 host in %q", raw)
-		}
-		hostPart = "[" + strings.ToLower(host) + "]"
+		// CSP3 host-source expressions cannot represent IPv6 literals, so browsers ignore them.
+		return "", fmt.Errorf("frame-ancestors: IPv6 literal not supported in %q", raw)
 	} else if ip := net.ParseIP(host); ip != nil {
 		if ip.To4() == nil || ip.String() != host {
 			return "", fmt.Errorf("frame-ancestors: invalid IPv4 host in %q", raw)
@@ -303,16 +300,30 @@ func validOriginHostname(host string) bool {
 			}
 		}
 	}
-	// Reject an all-numeric final label (RFC 1123 / WHATWG host rule; avoids ambiguous IPv4 forms).
+	// Reject an all-numeric or hex-numeric final label (WHATWG IPv4 parsing accepts forms like 1.2.3.0x4).
 	last := labels[len(labels)-1]
-	allDigits := true
-	for i := 0; i < len(last); i++ {
-		if last[i] < '0' || last[i] > '9' {
-			allDigits = false
-			break
+	return !isNumericLabel(last)
+}
+
+func isNumericLabel(label string) bool {
+	if len(label) == 0 {
+		return true
+	}
+	if len(label) > 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+		for i := 2; i < len(label); i++ {
+			c := label[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
 		}
 	}
-	return !allDigits
+	return true
 }
 
 // buildFrameAncestorsPolicy builds the baseline CSP frame-ancestors directive from
