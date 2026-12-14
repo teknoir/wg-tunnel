@@ -405,7 +405,7 @@ const (
 	AnnotationBotCreatedBy = "teknoir.org/teknoirbot-created-by" // the creator's email
 	AnnotationBotAccess    = "teknoir.org/teknoirbot-access"     // BotAccess*
 	BotDevicePrefix        = "tb-"
-	BotAccessNone          = "none"    // only the creator
+	BotAccessNone          = "none"    // the creator or a teamspace admin
 	BotAccessRead          = "read"    // the creator or a teamspace admin
 	BotAccessCreator       = "creator" // only the creator
 )
