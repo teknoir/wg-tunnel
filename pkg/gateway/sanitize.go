@@ -54,6 +54,7 @@ func platformCookie(name string, extra []string) bool {
 func stripRequestHeaders(h http.Header, extra []string) {
 	h.Del("Authorization")
 	h.Del("Proxy-Authorization")
+	h.Del("Verified-Jwt")
 	h.Del("X-Forwarded-Access-Token")
 	// oauth2-proxy identity headers in their other spellings.
 	h.Del("X-Forwarded-User")
